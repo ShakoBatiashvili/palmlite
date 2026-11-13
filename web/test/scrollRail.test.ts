@@ -12,7 +12,7 @@ beforeEach(async () => {
   vi.stubGlobal('fetch', () => Promise.reject(new Error('offline')))
   FakeSocket.all = []
   localStorage.clear()
-  localStorage.setItem('cmdpalm.token', 'saved')
+  localStorage.setItem('palmlite.token', 'saved')
   vi.resetModules()
   conn = await import('../src/lib/connection')
 })

@@ -1,125 +1,43 @@
-//! End-to-end tests: a real server on a loopback port, a WebSocket client,
-//! and an input engine that records the events it would post.
+//! End-to-end tests: a real server on a loopback port, a TLS WebSocket client
+//! that trusts the server's own certificate authority, and an input engine
+//! that records the events it would post.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::rustls::{self, pki_types};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::api::{HostConfig, HostDelegate, HostEvent, LinkHost, NativeCommand};
+use crate::api::{HostConfig, HostDelegate, HostEvent, LinkHost};
 use crate::host::{CoreHost, Shared};
 use crate::input::{EventSink, InputEngine, SharedRecorder, Synth};
-use crate::keycodes::{KEY_C, KEY_COMMAND, KEY_Q, KEY_RETURN, KEY_RIGHT_COMMAND, KEY_V, flags, mods};
-use crate::protocol::{AppEntry, AppOp};
+use crate::keycodes::{KEY_COMMAND, KEY_Q, KEY_RIGHT_COMMAND, flags};
 
 #[derive(Default)]
 struct MockDelegate {
     events: Mutex<Vec<HostEvent>>,
-    opened: Mutex<Vec<String>>,
-    voice: Mutex<Vec<&'static str>>,
-    voice_requests: Mutex<Vec<Option<u32>>>,
-    voice_gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
-    /// The events posted so far, to tell when each call below happened.
-    posted: SharedRecorder,
-    /// App, link and shortcut calls, with how many events were posted by then.
-    calls: Mutex<Vec<(String, usize)>>,
-    /// The next app list is slow and lists an app that has since quit.
-    slow_stale_apps: std::sync::atomic::AtomicBool,
-    /// The clipboard takes a while to accept pasted text.
-    slow_paste: std::sync::atomic::AtomicBool,
-}
-
-impl MockDelegate {
-    fn call(&self, name: String) {
-        let posted = self.posted.0.lock().unwrap().len();
-        self.calls.lock().unwrap().push((name, posted));
-    }
+    volumes: Mutex<Vec<(Option<f32>, Option<bool>)>>,
 }
 
 impl HostDelegate for MockDelegate {
     fn on_event(&self, event: HostEvent) {
         self.events.lock().unwrap().push(event);
     }
-    fn list_apps(&self) -> Vec<AppEntry> {
-        if self.slow_stale_apps.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(300));
-            return vec![AppEntry {
-                id: "com.quit".into(),
-                name: "Quit".into(),
-                running: true,
-                active: false,
-                hidden: false,
-            }];
-        }
-        vec![AppEntry {
-            id: "com.apple.Safari".into(),
-            name: "Safari".into(),
-            running: true,
-            active: false,
-            hidden: false,
-        }]
-    }
-    fn app_icon(&self, _id: String, _size: u32) -> Option<Vec<u8>> {
-        Some(b"\x89PNG".to_vec())
-    }
-    fn app_action(&self, id: String, _op: AppOp) -> bool {
-        self.call(format!("app {id}"));
-        self.opened.lock().unwrap().push(id);
-        true
-    }
-    fn open_url(&self, url: String) -> bool {
-        self.call(format!("url {url}"));
-        true
-    }
-    fn native(&self, _command: NativeCommand) -> bool {
-        true
-    }
-    fn run_shortcut(&self, name: String) -> bool {
-        self.call(format!("shortcut {name}"));
-        true
-    }
-    fn set_volume(&self, _value: Option<f32>, _muted: Option<bool>) {}
-    fn clipboard_text(&self) -> Option<String> {
-        Some("from mac".into())
-    }
-    fn set_clipboard_text(&self, _text: String) {}
-    fn begin_paste(&self, _text: String) -> bool {
-        if self.slow_paste.load(std::sync::atomic::Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        true
-    }
-    fn end_paste(&self) {}
-    fn voice_start(&self, _session: u64, _locale: Option<String>, request_id: Option<u32>) -> bool {
-        // Starting recognition is slow; a stop sent meanwhile must wait for it.
-        if let Some((started, ready)) = self.voice_gate.lock().unwrap().take() {
-            started.send(()).unwrap();
-            ready.recv_timeout(Duration::from_secs(5)).unwrap();
-        } else {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        self.voice_requests.lock().unwrap().push(request_id);
-        self.voice.lock().unwrap().push("start");
-        true
-    }
-    fn voice_audio(&self, _session: u64, _pcm: Vec<u8>) {
-        self.voice.lock().unwrap().push("audio");
-    }
-    fn voice_stop(&self, _session: u64, _cancel: bool) {
-        self.voice.lock().unwrap().push("stop");
+    fn set_volume(&self, value: Option<f32>, muted: Option<bool>) {
+        self.volumes.lock().unwrap().push((value, muted));
     }
 }
 
 struct Fixture {
     host: CoreHost,
-    config: HostConfig,
     delegate: Arc<MockDelegate>,
     recorder: SharedRecorder,
     port: u16,
+    tls: tokio_rustls::TlsConnector,
     _dir: tempfile::TempDir,
     rt: tokio::runtime::Runtime,
 }
@@ -147,7 +65,7 @@ fn fixture_with(paced: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let web = dir.path().join("web");
     std::fs::create_dir_all(web.join("assets")).unwrap();
-    std::fs::write(web.join("index.html"), "<!doctype html><title>CmdPalm</title>").unwrap();
+    std::fs::write(web.join("index.html"), "<!doctype html><title>PalmLite</title>").unwrap();
     std::fs::write(web.join("assets/app-1234.js"), "console.log(1)").unwrap();
     let config = HostConfig {
         port: 0,
@@ -157,11 +75,6 @@ fn fixture_with(paced: bool) -> Fixture {
         computer_name: "Test Mac".into(),
         app_version: "1.0.0".into(),
         link_host: LinkHost::HostName,
-        allow_local_proxy: false,
-        allow_pin: true,
-        allow_approval: true,
-        allow_shell: false,
-        voice_available: true,
     };
     let recorder = SharedRecorder::default();
     let sink = recorder.clone();
@@ -170,19 +83,42 @@ fn fixture_with(paced: bool) -> Fixture {
     } else {
         InputEngine::spawn(move || sink, Box::new(|_| {}))
     };
-    let delegate = Arc::new(MockDelegate { posted: recorder.clone(), ..MockDelegate::default() });
-    let shared = Arc::new(Shared::new(config.clone(), delegate.clone(), &engine, Box::new(|| true)));
+    let delegate = Arc::new(MockDelegate::default());
+    let shared = Arc::new(Shared::new(config, delegate.clone(), &engine, Box::new(|| true)));
     let host = CoreHost::with_shared(shared, Some(engine));
     let port = host.start().unwrap();
+    let tls = trusting(host.ca_certificate());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    Fixture { host, config, delegate, recorder, port, _dir: dir, rt }
+    Fixture { host, delegate, recorder, port, tls, _dir: dir, rt }
 }
 
-type Client = tokio_tungstenite::WebSocketStream<TcpStream>;
+/// A TLS client that trusts only the server's own authority, like a phone
+/// that installed the certificate.
+fn trusting(ca_der: Vec<u8>) -> tokio_rustls::TlsConnector {
+    assert!(!ca_der.is_empty(), "the server made its certificate authority");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(pki_types::CertificateDer::from(ca_der)).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
 
-async fn connect(port: u16) -> Client {
-    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let (ws, _) = tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}/ws"), tcp).await.unwrap();
+type Tls = tokio_rustls::client::TlsStream<TcpStream>;
+type Client = tokio_tungstenite::WebSocketStream<Tls>;
+
+async fn tls_stream(f: &Fixture) -> Tls {
+    let tcp = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+    let name = pki_types::ServerName::try_from("localhost").unwrap();
+    f.tls.connect(name, tcp).await.expect("the certificate is valid for localhost")
+}
+
+async fn connect(f: &Fixture) -> Client {
+    let tls = tls_stream(f).await;
+    let (ws, _) = tokio_tungstenite::client_async(format!("wss://localhost:{}/ws", f.port), tls).await.unwrap();
     ws
 }
 
@@ -210,87 +146,147 @@ async fn recv_kind(ws: &mut Client, kind: &str) -> Value {
 }
 
 fn hello(device: &str, auth: Value) -> Value {
-    json!({"t": "hello", "v": 1, "device": {"id": device, "name": "Test Phone", "model": "iPhone"}, "auth": auth})
+    json!({"t": "hello", "v": 2, "device": {"id": device, "name": "Test Phone", "model": "iPhone"}, "auth": auth})
+}
+
+fn code(f: &Fixture) -> String {
+    f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string()
+}
+
+/// Pair with the QR code and return the open connection.
+async fn paired(f: &Fixture, device: &str) -> (Client, Value) {
+    let mut ws = connect(f).await;
+    send(&mut ws, hello(device, json!({"method": "pair", "code": code(f)}))).await;
+    let welcome = recv(&mut ws).await;
+    assert_eq!(welcome["t"], "welcome", "{welcome}");
+    (ws, welcome)
+}
+
+/// Write a raw request and read whatever comes back, tolerating a TLS peer
+/// that closes without `close_notify`.
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, request: &str) -> String {
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn get(path: &str, host: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+}
+
+async fn https_get(f: &Fixture, path: &str) -> String {
+    exchange(tls_stream(f).await, &get(path, &format!("localhost:{}", f.port))).await
+}
+
+async fn http_get(f: &Fixture, path: &str) -> String {
+    let tcp = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+    exchange(tcp, &get(path, &format!("127.0.0.1:{}", f.port))).await
 }
 
 #[test]
-fn pin_pairing_then_token_reconnect() {
+fn qr_pairing_then_token_reconnect() {
     let f = fixture();
-    let pin = f.host.pairing_info().pin;
-    f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone-1", json!({"method": "pin", "pin": pin}))).await;
-        assert_eq!(recv(&mut ws).await["reason"], "pinClosed", "the PIN only works while the Mac shows it");
-    });
-    f.host.set_pin_shown(true);
+    let first = code(&f);
     let token = f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone-1", json!({"method": "pin", "pin": "000001"}))).await;
-        assert_eq!(recv(&mut ws).await["reason"], "wrongPin");
+        let mut ws = connect(&f).await;
+        send(&mut ws, hello("phone-1", json!({"method": "pair", "code": "wrong"}))).await;
+        assert_eq!(recv(&mut ws).await["reason"], "expiredCode");
 
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone-1", json!({"method": "pin", "pin": pin}))).await;
+        let mut ws = connect(&f).await;
+        send(&mut ws, hello("phone-1", json!({"method": "pair", "code": first}))).await;
         let welcome = recv(&mut ws).await;
         assert_eq!(welcome["t"], "welcome");
         assert_eq!(welcome["host"]["name"], "Test Mac");
-        assert!(welcome["deck"]["pages"].as_array().unwrap().len() >= 2);
+        assert_eq!(welcome["features"]["secure"], true);
+        assert!(welcome.get("deck").is_none() && welcome.get("sessionKey").is_none());
         welcome["token"].as_str().unwrap().to_string()
     });
-    assert_ne!(f.host.pairing_info().pin, pin, "PIN is single-use");
+    assert_ne!(code(&f), first, "the QR code is single use");
     assert_eq!(f.host.trusted_devices().len(), 1);
 
     f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
+        let mut ws = connect(&f).await;
+        send(&mut ws, hello("phone-2", json!({"method": "pair", "code": first}))).await;
+        assert_eq!(recv(&mut ws).await["reason"], "expiredCode", "a used code can't pair another device");
+
+        let mut ws = connect(&f).await;
         send(&mut ws, hello("phone-1", json!({"method": "token", "token": token}))).await;
         let welcome = recv(&mut ws).await;
         assert_eq!(welcome["t"], "welcome");
         assert!(welcome.get("token").is_none(), "no new token on reconnect");
-
         send(&mut ws, json!({"t": "ping", "id": 7})).await;
         assert_eq!(recv_kind(&mut ws, "pong").await["id"], 7);
 
-        send(&mut ws, json!({"t": "apps"})).await;
-        assert_eq!(recv_kind(&mut ws, "apps").await["apps"][0]["name"], "Safari");
-
-        send(&mut ws, json!({"t": "clipboardGet"})).await;
-        assert_eq!(recv_kind(&mut ws, "clipboard").await["text"], "from mac");
-
-        send(&mut ws, json!({"t": "action", "id": 3, "action": {"kind": "shell", "command": "true"}})).await;
-        let result = recv_kind(&mut ws, "actionResult").await;
-        assert_eq!(result["ok"], false, "shell is off by default");
-
-        send(&mut ws, json!({"t": "action", "id": 4, "action": {"kind": "app", "id": "com.apple.Safari"}})).await;
-        assert_eq!(recv_kind(&mut ws, "actionResult").await["ok"], true);
-
-        // Clicks are limited to 1–3, so the Mac can't read this one.
-        send(&mut ws, json!({"t": "action", "id": 5, "action": {"kind": "mouse", "button": "left", "clicks": 300}}))
-            .await;
-        let result = recv_kind(&mut ws, "actionResult").await;
-        assert_eq!(
-            (&result["id"], &result["ok"]),
-            (&json!(5), &json!(false)),
-            "an unreadable action is still answered"
-        );
-        send(&mut ws, json!({"t": "deckSave", "deck": {"version": 1, "pages": "none"}})).await;
-        assert_eq!(recv_kind(&mut ws, "notice").await["code"], "deck");
-    });
-    assert_eq!(f.delegate.opened.lock().unwrap().as_slice(), ["com.apple.Safari"]);
-
-    f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
+        let mut ws = connect(&f).await;
         send(&mut ws, hello("phone-2", json!({"method": "token", "token": "forged"}))).await;
         assert_eq!(recv(&mut ws).await["reason"], "unknown");
+        let mut ws = connect(&f).await;
+        send(&mut ws, hello("phone-2", json!({"method": "token", "token": token}))).await;
+        assert_eq!(recv(&mut ws).await["reason"], "unknown", "a token only works for its own device");
     });
+}
+
+#[test]
+fn pin_and_approval_pairing_are_gone() {
+    let f = fixture();
+    f.rt.block_on(async {
+        for auth in [json!({"method": "pin", "pin": "123456"}), json!({"method": "approve"})] {
+            let mut ws = connect(&f).await;
+            send(&mut ws, hello("guest", auth)).await;
+            let reply = recv(&mut ws).await;
+            assert_eq!(reply["t"], "bye", "{reply}");
+        }
+    });
+    assert!(f.host.trusted_devices().is_empty());
+    assert!(
+        !f.delegate.events.lock().unwrap().iter().any(|e| matches!(e, HostEvent::Paired { .. })),
+        "nobody on the network can make anything appear on the Mac"
+    );
+}
+
+#[test]
+fn removed_features_sent_over_the_wire_do_nothing() {
+    let f = fixture();
+    f.rt.block_on(async {
+        let (mut ws, _) = paired(&f, "phone").await;
+        for removed in [
+            json!({"t": "action", "id": 1, "action": {"kind": "shell", "command": "touch /tmp/palmlite-pwned"}}),
+            json!({"t": "action", "id": 2, "action": {"kind": "url", "url": "file:///System/Applications/Calculator.app"}}),
+            json!({"t": "action", "id": 3, "action": {"kind": "app", "id": "com.apple.Terminal"}}),
+            json!({"t": "apps"}),
+            json!({"t": "appAction", "id": "com.apple.Terminal", "op": "open"}),
+            json!({"t": "clipboardGet"}),
+            json!({"t": "clipboardSet", "text": "x"}),
+            json!({"t": "deckSave", "deck": {"version": 1, "pages": []}}),
+            json!({"t": "voiceStart"}),
+            json!({"t": "settingsList"}),
+            json!({"t": "text", "text": "pasted", "mode": "paste"}),
+        ] {
+            send(&mut ws, removed).await;
+        }
+        ws.send(Message::binary(vec![0x10u8, 0, 0, 0, 0])).await.unwrap();
+        // Still connected, and nothing was answered but the ping.
+        send(&mut ws, json!({"t": "ping", "id": 9})).await;
+        let reply = recv(&mut ws).await;
+        assert_eq!((reply["t"].as_str(), reply["id"].as_u64()), (Some("pong"), Some(9)), "{reply}");
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(f.recorder.take().is_empty(), "no input was posted");
+    assert!(!std::path::Path::new("/tmp/palmlite-pwned").exists());
 }
 
 #[test]
 fn combos_from_the_wire_reach_the_engine_and_release_on_disconnect() {
     let f = fixture();
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
     f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("ipad", json!({"method": "pair", "code": code}))).await;
-        assert_eq!(recv(&mut ws).await["t"], "welcome");
+        let (mut ws, _) = paired(&f, "ipad").await;
         // Hold ⌘ like a finger resting on the key, then tap Q.
         send(&mut ws, json!({"t": "key", "code": KEY_COMMAND, "down": true})).await;
         send(&mut ws, json!({"t": "tap", "code": KEY_Q})).await;
@@ -317,114 +313,204 @@ fn combos_from_the_wire_reach_the_engine_and_release_on_disconnect() {
 }
 
 #[test]
-fn approval_flow() {
+fn pointer_frames_move_and_bad_floats_are_ignored() {
     let f = fixture();
     f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("guest", json!({"method": "approve"}))).await;
-        assert_eq!(recv(&mut ws).await["t"], "pending");
-        let request = loop {
-            let found = f.delegate.events.lock().unwrap().iter().find_map(|e| match e {
-                HostEvent::ApprovalRequested { request } => Some(request.clone()),
-                _ => None,
-            });
-            if let Some(request) = found {
-                break request;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        assert_eq!(request.device_name, "Test Phone");
-        f.host.respond_approval(request.id, true);
-        assert_eq!(recv(&mut ws).await["t"], "welcome");
-        assert_eq!(f.host.connected_devices().len(), 1);
-
-        f.host.forget_device("guest".into());
-        let bye = recv_kind(&mut ws, "bye").await;
-        assert!(bye.get("reconnect").is_none(), "a removed device must not reconnect on its own");
+        let (mut ws, _) = paired(&f, "phone").await;
+        let mut frame = vec![0x01u8];
+        frame.extend_from_slice(&3.0f32.to_le_bytes());
+        frame.extend_from_slice(&(-2.0f32).to_le_bytes());
+        ws.send(Message::binary(frame)).await.unwrap();
+        let mut bad = vec![0x01u8];
+        bad.extend_from_slice(&f32::NAN.to_le_bytes());
+        bad.extend_from_slice(&1.0f32.to_le_bytes());
+        ws.send(Message::binary(bad)).await.unwrap();
+        send(&mut ws, json!({"t": "ping", "id": 1})).await;
+        recv_kind(&mut ws, "pong").await;
     });
-    assert!(f.host.trusted_devices().is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    // The engine may smooth one move into several events; they add up to the
+    // one finite frame, and the NaN frame adds nothing.
+    let (dx, dy) = f.recorder.take().into_iter().fold((0.0, 0.0), |(x, y), e| match e {
+        Synth::Move { dx, dy, .. } => (x + dx, y + dy),
+        _ => (x, y),
+    });
+    assert!((dx - 3.0f64).abs() < 1e-6 && (dy + 2.0f64).abs() < 1e-6, "({dx}, {dy})");
 }
 
 #[test]
-fn serves_the_web_client_and_guards_icons() {
+fn serves_the_web_client_over_https() {
     let f = fixture();
     f.rt.block_on(async {
-        let port = f.port;
-        let get_from = |host: String, path: &'static str| async move {
-            let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            tcp.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes())
-                .await
-                .unwrap();
-            let mut out = Vec::new();
-            tcp.read_to_end(&mut out).await.unwrap();
-            String::from_utf8_lossy(&out).into_owned()
-        };
-        let get = |path: &'static str| get_from(format!("127.0.0.1:{port}"), path);
-        assert!(get_from(format!("test.local:{port}"), "/").await.starts_with("HTTP/1.1 200"));
-        let rebound = get_from(format!("attacker.example:{port}"), "/api/info").await;
+        let rebound = exchange(tls_stream(&f).await, &get("/api/info", "attacker.example")).await;
         assert!(rebound.starts_with("HTTP/1.1 421"), "names that could be DNS-rebound are refused: {rebound}");
-        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        tcp.write_all(b"GET /api/info HTTP/1.1\r\nConnection: close\r\n\r\n").await.unwrap();
-        let mut out = Vec::new();
-        tcp.read_to_end(&mut out).await.unwrap();
-        assert!(out.starts_with(b"HTTP/1.1 421"), "requests without a Host header are refused");
-        let index = get("/").await;
+        let no_host = exchange(tls_stream(&f).await, "GET /api/info HTTP/1.1\r\nConnection: close\r\n\r\n").await;
+        assert!(no_host.starts_with("HTTP/1.1 421"), "requests without a Host header are refused");
+        let index = https_get(&f, "/").await;
         assert!(index.starts_with("HTTP/1.1 200"), "{index}");
-        assert!(index.contains("Cache-Control: no-cache") && index.contains("<title>CmdPalm"));
-        let route = get("/settings").await;
-        assert!(route.contains("<title>CmdPalm"), "client routes get the app shell");
-        let asset = get("/assets/app-1234.js").await;
-        assert!(asset.contains("immutable"));
-        assert!(get("/assets/missing.js").await.starts_with("HTTP/1.1 404"));
-        assert!(get("/../../etc/passwd").await.starts_with("HTTP/1.1 404"));
-        assert!(get("/api/icon?id=com.apple.Safari&k=bogus").await.starts_with("HTTP/1.1 403"));
-        let info = get("/api/info").await;
-        assert!(info.contains("\"name\":\"Test Mac\""));
-        assert!(get("/cmdpalm.crt").await.starts_with("HTTP/1.1 200"));
+        assert!(index.contains("Cache-Control: no-cache") && index.contains("<title>PalmLite"));
+        assert!(index.contains("connect-src 'self' wss:;"), "only encrypted sockets are allowed");
+        assert!(https_get(&f, "/settings").await.contains("<title>PalmLite"), "client routes get the app shell");
+        assert!(https_get(&f, "/assets/app-1234.js").await.contains("immutable"));
+        assert!(https_get(&f, "/assets/missing.js").await.starts_with("HTTP/1.1 404"));
+        assert!(https_get(&f, "/../../etc/passwd").await.starts_with("HTTP/1.1 404"));
+        assert!(https_get(&f, "/api/icon?id=com.apple.Safari").await.contains("<title>PalmLite"), "no icon API");
+        let info = https_get(&f, "/api/info").await;
+        assert!(info.contains("\"name\":\"Test Mac\"") && info.contains("\"protocol\":2"), "{info}");
+        assert!(!info.contains("version"), "the app version isn't handed to strangers");
+        assert!(https_get(&f, "/palmlite.crt").await.starts_with("HTTP/1.1 200"));
     });
+}
+
+/// Plain HTTP is only for installing the certificate; the control channel is
+/// refused there, so nothing typed can cross the network unencrypted.
+#[test]
+fn control_channel_requires_tls() {
+    let f = fixture();
+    f.rt.block_on(async {
+        let tcp = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+        let result = tokio_tungstenite::client_async(format!("ws://127.0.0.1:{}/ws", f.port), tcp).await;
+        assert!(result.is_err(), "plain WebSocket upgrade must be refused");
+        let refused = http_get(&f, "/ws").await;
+        assert!(refused.starts_with("HTTP/1.1 403") && refused.contains("https://"), "{refused}");
+    });
+}
+
+#[test]
+fn plain_http_serves_only_the_setup_page_and_certificate() {
+    let f = fixture();
+    f.rt.block_on(async {
+        let certificate = http_get(&f, "/palmlite.crt").await;
+        assert!(certificate.starts_with("HTTP/1.1 200"), "{certificate}");
+        assert!(certificate.contains("application/x-x509-ca-cert"));
+        let setup = http_get(&f, "/").await;
+        assert!(setup.starts_with("HTTP/1.1 200") && setup.contains("https://"), "{setup}");
+        let fingerprint = f.host.pairing_info().ca_fingerprint;
+        assert!(!fingerprint.is_empty() && setup.contains(&fingerprint), "the page shows the fingerprint to compare");
+        assert!(!setup.contains("<title>PalmLite</title>"), "the app itself is not served over plain HTTP");
+        assert!(!setup.to_ascii_lowercase().contains("<script"), "the setup page runs no code");
+        assert!(http_get(&f, "/api/info").await.starts_with("HTTP/1.1 404"));
+        assert!(http_get(&f, "/assets/app-1234.js").await.starts_with("HTTP/1.1 404"));
+        assert!(http_get(&f, "/index.html").await.starts_with("HTTP/1.1 404"));
+    });
+}
+
+#[test]
+fn pairing_links_use_https_and_setup_uses_http() {
+    let f = fixture();
+    let info = f.host.pairing_info();
+    let port = f.port;
+    assert!(info.link.starts_with(&format!("https://Test.local:{port}/#pair=")), "{}", info.link);
+    assert_eq!(info.setup_link, format!("http://Test.local:{port}/"));
+    assert_eq!(info.secure_address, format!("https://Test.local:{port}"));
+    assert!(!info.ca_fingerprint.is_empty());
 }
 
 #[test]
 fn pause_refuses_everything_that_acts_on_the_mac() {
     let f = fixture();
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
     f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        assert_eq!(recv(&mut ws).await["t"], "welcome");
+        let (mut ws, _) = paired(&f, "phone").await;
         f.host.set_paused(true);
         assert_eq!(recv_kind(&mut ws, "paused").await["paused"], true);
 
-        send(&mut ws, json!({"t": "action", "id": 1, "action": {"kind": "app", "id": "com.apple.Safari"}})).await;
-        let result = recv_kind(&mut ws, "actionResult").await;
-        assert_eq!(result["ok"], false);
-        send(&mut ws, json!({"t": "clipboardGet"})).await;
-        assert_eq!(recv_kind(&mut ws, "notice").await["code"], "paused");
         send(&mut ws, json!({"t": "text", "text": "hello", "mode": "unicode"})).await;
         assert_eq!(recv_kind(&mut ws, "notice").await["code"], "paused");
+        send(&mut ws, json!({"t": "tap", "code": KEY_Q})).await;
+        send(&mut ws, json!({"t": "volume", "value": 1.0})).await;
         send(&mut ws, json!({"t": "ping", "id": 2})).await;
         recv_kind(&mut ws, "pong").await;
 
         f.host.set_paused(false);
         recv_kind(&mut ws, "paused").await;
-        send(&mut ws, json!({"t": "action", "id": 3, "action": {"kind": "app", "id": "com.apple.Safari"}})).await;
-        assert_eq!(recv_kind(&mut ws, "actionResult").await["ok"], true);
+        send(&mut ws, json!({"t": "text", "text": "after", "mode": "unicode"})).await;
+        send(&mut ws, json!({"t": "ping", "id": 3})).await;
+        recv_kind(&mut ws, "pong").await;
     });
-    assert_eq!(
-        f.delegate.opened.lock().unwrap().as_slice(),
-        ["com.apple.Safari"],
-        "only the action after resuming ran"
-    );
-    assert!(!f.recorder.take().iter().any(|e| matches!(e, Synth::Text { .. })), "paused text is never typed");
+    std::thread::sleep(Duration::from_millis(200));
+    let events = f.recorder.take();
+    let typed: String =
+        events.iter().filter_map(|e| if let Synth::Text { text } = e { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(typed, "after", "paused text is never typed: {events:?}");
+    assert!(!events.iter().any(|e| matches!(e, Synth::Key { code, .. } if *code == KEY_Q)), "paused keys are dropped");
+    assert!(f.delegate.volumes.lock().unwrap().is_empty(), "paused volume changes are dropped");
+}
+
+#[test]
+fn text_is_capped_at_4k() {
+    let f = fixture();
+    f.rt.block_on(async {
+        let (mut ws, _) = paired(&f, "phone").await;
+        send(&mut ws, json!({"t": "text", "text": "x".repeat(4 * 1024 + 1)})).await;
+        assert_eq!(recv_kind(&mut ws, "notice").await["code"], "tooLong");
+        send(&mut ws, json!({"t": "edit", "delete": 0, "insert": "y".repeat(4 * 1024 + 1)})).await;
+        assert_eq!(recv_kind(&mut ws, "notice").await["code"], "tooLong");
+        send(&mut ws, json!({"t": "edit", "delete": 100_000, "insert": ""})).await;
+        assert_eq!(recv_kind(&mut ws, "notice").await["code"], "tooLong", "a flood of backspaces is refused too");
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(f.recorder.take().is_empty(), "nothing over the limit is typed");
+}
+
+#[test]
+fn oversized_messages_close_the_connection() {
+    let f = fixture();
+    f.rt.block_on(async {
+        let (mut ws, _) = paired(&f, "phone").await;
+        let huge = json!({"t": "text", "text": "x".repeat(80 * 1024)}).to_string();
+        let _ = ws.send(Message::text(huge)).await;
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match ws.next().await {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return true,
+                    Some(Ok(_)) => continue,
+                }
+            }
+        })
+        .await;
+        assert_eq!(closed, Ok(true), "messages over 64 KiB end the connection");
+    });
+}
+
+#[test]
+fn volume_reaches_the_mac_clamped() {
+    let f = fixture();
+    f.rt.block_on(async {
+        let (mut ws, _) = paired(&f, "phone").await;
+        send(&mut ws, json!({"t": "volume", "value": 7.5})).await;
+        send(&mut ws, json!({"t": "volume", "muted": true})).await;
+        send(&mut ws, json!({"t": "ping", "id": 1})).await;
+        recv_kind(&mut ws, "pong").await;
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let volumes = f.delegate.volumes.lock().unwrap().clone();
+    assert!(volumes.contains(&(Some(1.0), None)), "{volumes:?}");
+    assert!(volumes.contains(&(None, Some(true))), "{volumes:?}");
+}
+
+#[test]
+fn forgetting_a_device_disconnects_it_and_revokes_its_token() {
+    let f = fixture();
+    f.rt.block_on(async {
+        let (mut ws, welcome) = paired(&f, "phone").await;
+        let token = welcome["token"].as_str().unwrap().to_string();
+        f.host.forget_device("phone".into());
+        let bye = recv_kind(&mut ws, "bye").await;
+        assert!(bye.get("reconnect").is_none(), "a removed device must not reconnect on its own");
+
+        let mut ws = connect(&f).await;
+        send(&mut ws, hello("phone", json!({"method": "token", "token": token}))).await;
+        assert_eq!(recv(&mut ws).await["reason"], "unknown");
+    });
+    assert!(f.host.trusted_devices().is_empty());
 }
 
 #[test]
 fn disconnect_and_restart_tell_the_phone_whether_to_come_back() {
     let f = fixture();
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
     let token = f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, json!({"t": "hello", "v": 1, "device": {"id": "tab", "name": "Tab", "model": "iPad"}, "auth": {"method": "pair", "code": code}, "remember": true})).await;
+        let mut ws = connect(&f).await;
+        send(&mut ws, json!({"t": "hello", "v": 2, "device": {"id": "tab", "name": "Tab", "model": "iPad"}, "auth": {"method": "pair", "code": code(&f)}, "remember": true})).await;
         let welcome = recv(&mut ws).await;
         let session = f.host.connected_devices()[0].session;
         f.host.disconnect(session);
@@ -433,7 +519,7 @@ fn disconnect_and_restart_tell_the_phone_whether_to_come_back() {
         welcome["token"].as_str().unwrap().to_string()
     });
     let mut ws = f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
+        let mut ws = connect(&f).await;
         send(&mut ws, hello("tab", json!({"method": "token", "token": token}))).await;
         assert_eq!(recv(&mut ws).await["t"], "welcome");
         ws
@@ -483,305 +569,56 @@ fn only_local_host_names_are_served() {
 }
 
 #[test]
-fn trusts_forwarded_headers_only_from_an_allowed_proxy_on_this_mac() {
-    use crate::server::{client, parse_head};
-    let head = b"GET /ws HTTP/1.1\r\nHost: mac.example.com\r\nX-Forwarded-For: 10.0.0.9, 10.8.0.3\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: mac.example.com\r\n";
-    let request = parse_head(head).unwrap();
-    let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-    let phone: std::net::IpAddr = "10.8.0.3".parse().unwrap();
-    let proxied = client(&request, loopback, false, true);
-    assert_eq!(proxied.address, phone, "the proxy's own entry is the last one");
-    assert!(proxied.secure);
-    assert_eq!(proxied.host, Some("mac.example.com"));
-
-    let off = client(&request, loopback, false, false);
-    assert_eq!(off.address, loopback, "forwarded headers are ignored unless allowed");
-    assert!(!off.secure);
-
-    let lan: std::net::IpAddr = "192.168.1.20".parse().unwrap();
-    let direct = client(&request, lan, false, true);
-    assert_eq!(direct.address, lan, "a device on the network can't claim another address");
-    assert!(!direct.secure);
-
-    let appended = parse_head(b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8790\r\nX-Forwarded-For: 10.0.0.9, 10.8.0.3\r\nX-Forwarded-Proto: http, https\r\nX-Forwarded-Host: evil.example, mac.example.com\r\n").unwrap();
-    let appended = client(&appended, loopback, false, true);
-    assert_eq!(appended.host, Some("mac.example.com"), "the phone can't choose the host by sending its own header");
-    assert!(appended.secure);
-
-    let ported = parse_head(b"GET / HTTP/1.1\r\nHost: mac.local\r\nX-Forwarded-For: [fd00::9]:51234\r\n").unwrap();
-    assert_eq!(client(&ported, loopback, false, true).address, "fd00::9".parse::<std::net::IpAddr>().unwrap());
-
-    let plain = parse_head(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8790\r\n").unwrap();
-    assert_eq!(client(&plain, "::1".parse().unwrap(), true, true).address, "::1".parse::<std::net::IpAddr>().unwrap());
-}
-
-#[test]
-fn works_behind_a_reverse_proxy_when_allowed() {
+fn forwarded_headers_are_never_believed() {
     let f = fixture();
-    let mut config = f.config.clone();
-    config.link_host = LinkHost::Custom { address: "https://mac.example.com".into() };
-    f.host.update_config(config.clone());
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-    let port = f.port;
-    let get = |extra: &'static str| async move {
-        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let head = format!("GET /api/info HTTP/1.1\r\n{extra}Connection: close\r\n\r\n");
-        tcp.write_all(head.as_bytes()).await.unwrap();
-        let mut out = Vec::new();
-        tcp.read_to_end(&mut out).await.unwrap();
-        String::from_utf8_lossy(&out).into_owned()
-    };
-    let proxied = "Host: mac.example.com\r\nX-Forwarded-For: 10.8.0.3\r\nX-Forwarded-Proto: https\r\n";
     f.rt.block_on(async {
-        let info = get(proxied).await;
-        assert!(info.contains("\"secure\":false"), "not believed until allowed: {info}");
+        let (_ws, _) = paired(&f, "phone").await;
     });
-    config.allow_local_proxy = true;
-    f.host.update_config(config);
-    f.rt.block_on(async {
-        let info = get(proxied).await;
-        assert!(info.starts_with("HTTP/1.1 200") && info.contains("\"secure\":true"), "{info}");
-        let rewritten =
-            get("Host: 127.0.0.1:8790\r\nX-Forwarded-For: 10.8.0.3\r\nX-Forwarded-Host: evil.example\r\n").await;
-        assert!(rewritten.starts_with("HTTP/1.1 421"), "forwarded names are checked too: {rewritten}");
-
-        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let request = tokio_tungstenite::tungstenite::http::Request::builder()
-            .uri(format!("ws://127.0.0.1:{port}/ws"))
-            .header("Host", "mac.example.com")
-            .header("Origin", "https://mac.example.com")
-            .header("X-Forwarded-For", "fd00:8::42")
-            .header("X-Forwarded-Proto", "https")
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", tokio_tungstenite::tungstenite::handshake::client::generate_key())
-            .body(())
-            .unwrap();
-        let (mut ws, _) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        let welcome = recv(&mut ws).await;
-        assert_eq!(welcome["t"], "welcome");
-        assert_eq!(welcome["features"]["secure"], true, "HTTPS ended at the proxy still counts");
-    });
-    let device = &f.host.connected_devices()[0];
-    assert_eq!(device.address, "fd00:8::42");
-    assert!(device.secure);
-}
-
-#[test]
-fn a_proxy_on_ipv6_loopback_gets_the_proxy_limit() {
-    use crate::server::ConnectionSlot;
-    let f = fixture();
-    let mut config = f.config.clone();
-    config.allow_local_proxy = true;
-    let engine = InputEngine::spawn(SharedRecorder::default, Box::new(|_| {}));
-    let shared = Arc::new(Shared::new(config, f.delegate.clone(), &engine, Box::new(|| true)));
-    let loopback: std::net::IpAddr = "::1".parse().unwrap();
-    let slots: Vec<_> = std::iter::from_fn(|| ConnectionSlot::take(&shared, loopback)).take(100).collect();
-    assert_eq!(slots.len(), 64);
-}
-
-#[test]
-fn phones_on_one_ipv6_network_get_their_own_connections() {
-    use crate::server::ConnectionSlot;
-    let f = fixture();
-    let engine = InputEngine::spawn(SharedRecorder::default, Box::new(|_| {}));
-    let shared = Arc::new(Shared::new(f.config.clone(), f.delegate.clone(), &engine, Box::new(|| true)));
-    let take = |address: &str| {
-        let address: std::net::IpAddr = address.parse().unwrap();
-        std::iter::from_fn(|| ConnectionSlot::take(&shared, address)).take(100).collect::<Vec<_>>()
-    };
-    let first = take("fd00::5");
-    assert_eq!(first.len(), 16);
-    let second = take("fd00::6");
-    assert_eq!(second.len(), 16, "a second phone in the same /64 isn't refused");
-    let rest: Vec<_> = (7..20).flat_map(|host| take(&format!("fd00::{host}"))).collect();
-    assert_eq!(rest.len(), 32, "one /64 can't take every connection");
-    let other = take("fd01::5");
-    assert_eq!(other.len(), 16);
-    drop(first);
-    assert_eq!(take("fd00::5").len(), 16, "closed connections free their slots");
+    assert_eq!(f.host.connected_devices()[0].address, "127.0.0.1");
+    let request = "GET /api/info HTTP/1.1\r\nHost: mac.example.com\r\nX-Forwarded-Host: localhost\r\nX-Forwarded-For: 10.9.9.9\r\nConnection: close\r\n\r\n";
+    let reply = f.rt.block_on(async { exchange(tls_stream(&f).await, request).await });
+    assert!(reply.starts_with("HTTP/1.1 421"), "X-Forwarded-Host can't smuggle in a public name: {reply}");
 }
 
 #[test]
 fn requests_with_a_body_are_refused() {
     let f = fixture();
     f.rt.block_on(async {
-        let mut tcp = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
-        let smuggled = "GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 44\r\n\r\nGET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-        tcp.write_all(smuggled.as_bytes()).await.unwrap();
-        let mut out = Vec::new();
-        tcp.read_to_end(&mut out).await.unwrap();
-        let out = String::from_utf8_lossy(&out);
+        let tcp = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+        let smuggled = "GET /palmlite.crt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 48\r\n\r\nGET /palmlite.crt HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let out = exchange(tcp, smuggled).await;
         assert!(out.starts_with("HTTP/1.1 400"), "{out}");
         assert_eq!(out.matches("HTTP/1.1").count(), 1, "the body is never read as a request: {out}");
     });
 }
 
 #[test]
-fn abandoned_approval_requests_back_off() {
-    let f = fixture();
-    let ended =
-        || f.delegate.events.lock().unwrap().iter().filter(|e| matches!(e, HostEvent::ApprovalEnded { .. })).count();
-    f.rt.block_on(async {
-        for attempt in 1..=3 {
-            let mut ws = connect(f.port).await;
-            send(&mut ws, hello("pest", json!({"method": "approve"}))).await;
-            assert_eq!(recv(&mut ws).await["t"], "pending");
-            drop(ws);
-            while ended() < attempt {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("pest", json!({"method": "approve"}))).await;
-        let denied = recv(&mut ws).await;
-        assert_eq!(denied["reason"], "blocked", "{denied}");
-        assert!(denied["retryAfter"].as_u64().is_some());
-    });
-}
-
-#[test]
-fn custom_pairing_addresses() {
-    use crate::host::custom_link;
-    let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
-    assert_eq!(
-        custom_link("https://Mac.example.com/", 8790),
-        pair("https://Mac.example.com", "https://Mac.example.com"),
-        "a URL keeps its own port, so a proxy on 443 works"
-    );
-    assert_eq!(custom_link(" studio.lan ", 8790), pair("http://studio.lan:8790", "https://studio.lan:8790"));
-    assert_eq!(custom_link("studio.lan:9000", 8790), pair("http://studio.lan:9000", "https://studio.lan:9000"));
-    assert_eq!(custom_link("http://10.0.0.2:8790", 1), pair("http://10.0.0.2:8790", "https://10.0.0.2:8790"));
-    assert_eq!(
-        custom_link("fd7a:115c:a1e0::1", 8790),
-        pair("http://[fd7a:115c:a1e0::1]:8790", "https://[fd7a:115c:a1e0::1]:8790")
-    );
-    assert_eq!(custom_link("[::1]", 8790), pair("http://[::1]:8790", "https://[::1]:8790"));
-    for bad in ["", "   ", "ftp://studio", "studio/path", "user@studio", "https://", "studio?x"] {
-        assert_eq!(custom_link(bad, 8790), None, "{bad:?}");
-    }
-
-    let f = fixture();
-    let mut config = f.config.clone();
-    config.link_host = LinkHost::Custom { address: "https://cmdpalm.example.com".into() };
-    f.host.update_config(config);
-    let info = f.host.pairing_info();
-    assert!(info.link.starts_with("https://cmdpalm.example.com/#pair="), "{}", info.link);
-    assert_eq!(info.address, "https://cmdpalm.example.com");
-    f.rt.block_on(async {
-        let mut tcp = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
-        tcp.write_all(b"GET /api/info HTTP/1.1\r\nHost: CMDPALM.example.com\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let mut out = Vec::new();
-        tcp.read_to_end(&mut out).await.unwrap();
-        assert!(out.starts_with(b"HTTP/1.1 200"), "the custom name is served: {}", String::from_utf8_lossy(&out));
-    });
-
-    let mut config = f.config.clone();
-    config.link_host = LinkHost::Custom { address: "not a url/".into() };
-    f.host.update_config(config);
-    assert!(f.host.pairing_info().address.starts_with("http://Test.local:"), "an unusable address falls back");
-}
-
-#[test]
 fn device_ids_must_be_plain_text() {
     let f = fixture();
     f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello(" spaced ", json!({"method": "approve"}))).await;
+        let mut ws = connect(&f).await;
+        send(&mut ws, hello(" spaced ", json!({"method": "pair", "code": code(&f)}))).await;
         assert_eq!(recv(&mut ws).await["reason"], "incompatible");
     });
 }
 
 #[test]
-fn phone_settings_are_kept_per_device_and_can_be_copied() {
+fn old_clients_are_refused() {
     let f = fixture();
-    let pair = |id: &'static str| {
-        let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-        json!({"t": "hello", "v": 1, "device": {"id": id, "name": id, "model": "iPhone"}, "auth": {"method": "pair", "code": code}, "remember": true})
-    };
-    let token = f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, pair("phone")).await;
-        let welcome = recv(&mut ws).await;
-        assert!(welcome.get("settings").is_none());
-        send(&mut ws, json!({"t": "settingsSave", "settings": {"theme": "light"}, "updatedAt": 20})).await;
-        send(&mut ws, json!({"t": "settingsSave", "settings": [1], "updatedAt": 30})).await;
-        assert_eq!(recv_kind(&mut ws, "notice").await["code"], "settings");
-        welcome["token"].as_str().unwrap().to_string()
-    });
     f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone", json!({"method": "token", "token": token}))).await;
-        let welcome = recv(&mut ws).await;
-        assert_eq!(welcome["settings"], json!({"settings": {"theme": "light"}, "updatedAt": 20}));
-
-        let mut tablet = connect(f.port).await;
-        send(&mut tablet, pair("tablet")).await;
-        assert_eq!(recv(&mut tablet).await["t"], "welcome");
-        send(&mut tablet, json!({"t": "settingsList"})).await;
-        let list = recv_kind(&mut tablet, "settingsList").await;
-        assert_eq!(list["devices"], json!([{"id": "phone", "name": "Test Phone", "model": "iPhone", "updatedAt": 20}]));
-        send(&mut tablet, json!({"t": "settingsCopy", "from": "phone"})).await;
-        let copied = recv_kind(&mut tablet, "settings").await;
-        assert_eq!(copied["settings"]["theme"], "light");
-        assert!(copied.get("id").is_none(), "older clients can omit a request id");
-        send(&mut tablet, json!({"t": "settingsCopy", "from": "phone", "id": 42})).await;
-        let copied = recv_kind(&mut tablet, "settings").await;
-        assert_eq!(copied["id"], 42, "echo the request id so previews cannot use a delayed response");
-        assert_eq!(copied["settings"]["theme"], "light");
+        let mut ws = connect(&f).await;
+        let mut old = hello("phone", json!({"method": "pair", "code": code(&f)}));
+        old["v"] = json!(1);
+        send(&mut ws, old).await;
+        assert_eq!(recv(&mut ws).await["reason"], "incompatible", "a cached CmdPalm client can't talk to PalmLite");
     });
-    f.host.forget_device("phone".into());
-    f.rt.block_on(async {
-        let mut tablet = connect(f.port).await;
-        assert_eq!(f.host.trusted_devices().len(), 1);
-        send(&mut tablet, pair("tablet")).await;
-        recv_kind(&mut tablet, "welcome").await;
-        send(&mut tablet, json!({"t": "settingsCopy", "from": "phone"})).await;
-        assert_eq!(
-            recv_kind(&mut tablet, "notice").await["code"],
-            "settings",
-            "forgetting a device drops its settings"
-        );
-    });
-}
-
-#[test]
-fn voice_stops_after_it_starts_even_when_sent_right_away() {
-    let f = fixture();
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-    f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        assert_eq!(recv(&mut ws).await["t"], "welcome");
-        send(&mut ws, json!({"t": "voiceStart"})).await;
-        send(&mut ws, json!({"t": "voiceStop", "cancel": false})).await;
-        send(&mut ws, json!({"t": "voiceStart"})).await;
-        wait_for_voice(&f.delegate, 3).await;
-        drop(ws);
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while f.delegate.voice.lock().unwrap().len() < 4 && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(
-        f.delegate.voice.lock().unwrap().as_slice(),
-        ["start", "stop", "start", "stop"],
-        "a disconnect stops the voice it left running"
-    );
 }
 
 #[test]
 fn right_side_modifiers_arrive_from_the_wire_and_unknown_bits_are_refused() {
     let f = fixture();
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
     f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        assert_eq!(recv(&mut ws).await["t"], "welcome");
+        let (mut ws, _) = paired(&f, "phone").await;
         send(&mut ws, json!({"t": "tap", "code": KEY_Q, "mods": 0x100})).await;
         send(&mut ws, json!({"t": "tap", "code": KEY_Q, "mods": 0x1000})).await;
         send(&mut ws, json!({"t": "ping", "id": 1})).await;
@@ -803,299 +640,43 @@ fn right_side_modifiers_arrive_from_the_wire_and_unknown_bits_are_refused() {
 }
 
 #[test]
-fn deck_steps_wait_for_the_input_queued_before_them() {
+fn typing_stops_when_the_device_disconnects() {
     let f = fixture_with(true);
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-    // A hundred pieces of text, each followed by a short pause.
-    let text = "a".repeat(1600);
     f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        assert_eq!(recv(&mut ws).await["t"], "welcome");
-        let steps = json!([
-            {"kind": "text", "text": text},
-            {"kind": "app", "id": "com.apple.Notes"},
-            {"kind": "keys", "code": KEY_C, "mods": mods::COMMAND, "char": "c"},
-            {"kind": "shortcut", "name": "Tidy"},
-            {"kind": "url", "url": " https://example.com\n"},
-        ]);
-        send(&mut ws, json!({"t": "action", "id": 1, "action": {"kind": "sequence", "steps": steps}})).await;
-        let result = recv_kind(&mut ws, "actionResult").await;
-        assert_eq!(result["ok"], true, "{result}");
-    });
-    let events = f.recorder.take();
-    let typed = events.iter().filter(|e| matches!(e, Synth::Text { .. })).count();
-    assert_eq!(typed, 100);
-    assert!(events[typed..].iter().any(|e| matches!(e, Synth::Key { code: KEY_C, down: false, .. })), "{events:?}");
-    let all = events.len();
-    assert_eq!(
-        f.delegate.calls.lock().unwrap().as_slice(),
-        [
-            ("app com.apple.Notes".to_string(), typed),
-            ("shortcut Tidy".to_string(), all),
-            ("url https://example.com".to_string(), all),
-        ],
-        "the app comes forward after the typing, and the shortcut after ⌘C"
-    );
-}
-
-#[test]
-fn a_slow_app_list_never_replaces_a_newer_one() {
-    let f = fixture();
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-    f.delegate.slow_stale_apps.store(true, std::sync::atomic::Ordering::SeqCst);
-    f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        assert_eq!(recv(&mut ws).await["t"], "welcome");
-        send(&mut ws, json!({"t": "apps"})).await;
-        // Let the first list start before the app quits and the phone asks again.
+        let (mut ws, _) = paired(&f, "phone").await;
+        send(&mut ws, json!({"t": "text", "text": "a".repeat(2000), "mode": "keystrokes"})).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        send(&mut ws, json!({"t": "apps"})).await;
-        assert_eq!(recv_kind(&mut ws, "apps").await["apps"][0]["name"], "Safari");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        send(&mut ws, json!({"t": "ping", "id": 1})).await;
-        loop {
-            let message = recv(&mut ws).await;
-            assert_ne!(message["t"], "apps", "the older list arrived after the newer one: {message}");
-            if message["t"] == "pong" {
-                break;
-            }
+        drop(ws);
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    let before = f.recorder.take().len();
+    std::thread::sleep(Duration::from_millis(400));
+    let after = f.recorder.take().len();
+    assert!(before < 2 * 2000, "typing was cut short: {before} events");
+    assert_eq!(after, 0, "nothing more is typed once the phone is gone");
+}
+
+#[test]
+fn a_phone_cannot_queue_more_than_16k_of_untyped_text() {
+    let f = fixture_with(true);
+    f.rt.block_on(async {
+        let (mut ws, _) = paired(&f, "phone").await;
+        // Typing key by key is slow, so these pile up faster than they type.
+        for _ in 0..4 {
+            send(&mut ws, json!({"t": "text", "text": "a".repeat(4000), "mode": "keystrokes"})).await;
         }
+        send(&mut ws, json!({"t": "text", "text": "b".repeat(4000), "mode": "keystrokes"})).await;
+        assert_eq!(recv_kind(&mut ws, "notice").await["code"], "busy", "the fifth is refused while the rest type");
+        send(&mut ws, json!({"t": "edit", "delete": 0, "insert": "c".repeat(1000)})).await;
+        assert_eq!(recv_kind(&mut ws, "notice").await["code"], "busy", "live typing counts too");
     });
 }
 
 #[test]
-fn input_sent_after_a_paste_waits_for_its_command_v() {
+fn every_start_issues_a_new_pairing_code() {
     let f = fixture();
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-    f.delegate.slow_paste.store(true, std::sync::atomic::Ordering::SeqCst);
-    f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        assert_eq!(recv(&mut ws).await["t"], "welcome");
-        send(&mut ws, json!({"t": "text", "text": "hello", "mode": "paste"})).await;
-        send(&mut ws, json!({"t": "tap", "code": KEY_RETURN})).await;
-        send(&mut ws, json!({"t": "ping", "id": 1})).await;
-        recv_kind(&mut ws, "pong").await;
-    });
-    std::thread::sleep(Duration::from_millis(200));
-    let events = f.recorder.take();
-    let down = |key| events.iter().position(|e| matches!(e, Synth::Key { code, down: true, .. } if *code == key));
-    let (pasted, returned) = (down(KEY_V).expect("⌘V posted"), down(KEY_RETURN).expect("Return posted"));
-    assert!(pasted < returned, "Return arrived before the paste: {events:?}");
-}
-
-async fn wait_for_voice(delegate: &MockDelegate, count: usize) {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while delegate.voice.lock().unwrap().len() < count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("voice operation did not finish");
-}
-
-#[test]
-fn disabling_dictation_cancels_recognition_and_refuses_later_audio_and_results() {
-    let f = fixture();
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-    f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        recv_kind(&mut ws, "welcome").await;
-        send(&mut ws, json!({"t": "voiceStart", "id": 17})).await;
-        wait_for_voice(&f.delegate, 1).await;
-        let session = f.host.connected_devices()[0].session;
-        let mut config = f.config.clone();
-        config.voice_available = false;
-        f.host.update_config(config);
-        let stopped = recv_kind(&mut ws, "voice").await;
-        assert_eq!(stopped["state"], "unavailable", "older clients need a voice reply to release their microphone");
-        assert_eq!(stopped["id"], 17);
-        assert_eq!(recv_kind(&mut ws, "features").await["features"]["voice"], false);
-        assert_eq!(f.delegate.voice.lock().unwrap().as_slice(), ["start", "stop"]);
-        ws.send(Message::Binary(vec![crate::protocol::binary::AUDIO, 0, 0].into())).await.unwrap();
-        f.host.voice_update(
-            session,
-            crate::api::VoiceUpdate {
-                request_id: Some(17),
-                state: crate::protocol::VoiceState::Listening,
-                text: Some("late text".into()),
-                is_final: true,
-                message: None,
-            },
-        );
-        send(&mut ws, json!({"t": "ping", "id": 99})).await;
-        loop {
-            let message = recv(&mut ws).await;
-            assert_ne!(message["t"], "voice", "revoked recognition must not reach the phone");
-            if message["t"] == "pong" {
-                break;
-            }
-        }
-        assert!(!f.delegate.voice.lock().unwrap().contains(&"audio"));
-    });
-}
-
-#[test]
-fn pause_cancels_voice_and_resuming_requires_a_new_start() {
-    let f = fixture();
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-    f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        recv_kind(&mut ws, "welcome").await;
-        send(&mut ws, json!({"t": "voiceStart", "id": 1})).await;
-        wait_for_voice(&f.delegate, 1).await;
-        f.host.set_paused(true);
-        recv_kind(&mut ws, "paused").await;
-        f.host.set_paused(false);
-        recv_kind(&mut ws, "paused").await;
-        let session = f.host.connected_devices()[0].session;
-        f.host.voice_update(
-            session,
-            crate::api::VoiceUpdate {
-                request_id: Some(1),
-                state: crate::protocol::VoiceState::Listening,
-                text: Some("cancelled phrase".into()),
-                is_final: true,
-                message: None,
-            },
-        );
-        ws.send(Message::Binary(vec![crate::protocol::binary::AUDIO, 0, 0].into())).await.unwrap();
-        send(&mut ws, json!({"t": "ping", "id": 1})).await;
-        loop {
-            let message = recv(&mut ws).await;
-            assert_ne!(message["t"], "voice", "resume must not revive a cancelled dictation");
-            if message["t"] == "pong" {
-                break;
-            }
-        }
-        assert_eq!(f.delegate.voice.lock().unwrap().as_slice(), ["start", "stop"]);
-        send(&mut ws, json!({"t": "voiceStart", "id": 2})).await;
-        wait_for_voice(&f.delegate, 3).await;
-        ws.send(Message::Binary(vec![crate::protocol::binary::AUDIO, 0, 0].into())).await.unwrap();
-        send(&mut ws, json!({"t": "ping", "id": 2})).await;
-        recv_kind(&mut ws, "pong").await;
-        assert_eq!(f.delegate.voice.lock().unwrap().as_slice(), ["start", "stop", "start", "audio"]);
-    });
-}
-
-#[test]
-fn voice_updates_echo_their_dictation_id() {
-    let f = fixture();
-    let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-    f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        recv_kind(&mut ws, "welcome").await;
-        send(&mut ws, json!({"t": "voiceStart", "id": 42})).await;
-        wait_for_voice(&f.delegate, 1).await;
-        let session = f.host.connected_devices()[0].session;
-        f.host.voice_update(
-            session,
-            crate::api::VoiceUpdate {
-                request_id: Some(42),
-                state: crate::protocol::VoiceState::Stopped,
-                text: None,
-                is_final: false,
-                message: None,
-            },
-        );
-        assert_eq!(recv_kind(&mut ws, "voice").await["id"], 42);
-    });
-}
-
-#[test]
-fn deck_saves_acknowledge_persistence_and_reject_stale_revisions() {
-    let f = fixture();
-    f.rt.block_on(async {
-        let mut phone = connect(f.port).await;
-        let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-        send(&mut phone, hello("phone", json!({"method": "pair", "code": code}))).await;
-        let initial = recv_kind(&mut phone, "welcome").await;
-        let mut tablet = connect(f.port).await;
-        let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-        send(&mut tablet, hello("tablet", json!({"method": "pair", "code": code}))).await;
-        recv_kind(&mut tablet, "welcome").await;
-        let mut changed = initial["deck"].clone();
-        changed["pages"][0]["name"] = json!("Phone edit");
-        send(&mut phone, json!({"t": "deckSave", "deck": changed, "id": 7, "revision": initial["deckRevision"]})).await;
-        let accepted = recv_kind(&mut phone, "deckSaved").await;
-        assert_eq!(accepted["ok"], true);
-        assert_eq!(accepted["id"], 7);
-        assert_eq!(accepted["revision"], 1);
-        let disk: Value = serde_json::from_str(
-            &std::fs::read_to_string(std::path::Path::new(&f.config.data_dir).join("deck.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(disk["pages"][0]["name"], "Phone edit");
-        recv_kind(&mut tablet, "deck").await;
-        send(&mut tablet, json!({"t": "deckSave", "deck": initial["deck"], "id": 8, "revision": 0})).await;
-        let rejected = recv_kind(&mut tablet, "deckSaved").await;
-        assert_eq!(rejected["ok"], false);
-        assert_eq!(rejected["id"], 8);
-        assert_eq!(rejected["revision"], 1);
-        assert!(rejected["message"].as_str().unwrap().contains("another device"));
-        assert_eq!(serde_json::from_str::<Value>(&f.host.deck_json()).unwrap()["pages"][0]["name"], "Phone edit");
-    });
-}
-
-#[test]
-fn failed_deck_writes_are_acknowledged_without_changing_the_deck() {
-    let f = fixture();
-    std::fs::create_dir(std::path::Path::new(&f.config.data_dir).join("deck.json")).unwrap();
-    f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        let initial = recv_kind(&mut ws, "welcome").await;
-        let mut changed = initial["deck"].clone();
-        changed["pages"][0]["name"] = json!("Must not stick");
-        send(&mut ws, json!({"t": "deckSave", "deck": changed, "id": 9, "revision": 0})).await;
-        let rejected = recv_kind(&mut ws, "deckSaved").await;
-        assert_eq!(rejected["ok"], false);
-        assert_eq!(rejected["revision"], 0);
-        assert_eq!(serde_json::from_str::<Value>(&f.host.deck_json()).unwrap(), initial["deck"]);
-    });
-}
-
-#[test]
-fn queued_voice_starts_cannot_restart_recording_after_pause_and_resume() {
-    let f = fixture();
-    let (started, entering) = std::sync::mpsc::channel();
-    let (release, ready) = std::sync::mpsc::channel();
-    *f.delegate.voice_gate.lock().unwrap() = Some((started, ready));
-    f.rt.block_on(async {
-        let mut ws = connect(f.port).await;
-        let code = f.host.pairing_info().link.split("#pair=").nth(1).unwrap().to_string();
-        send(&mut ws, hello("phone", json!({"method": "pair", "code": code}))).await;
-        recv_kind(&mut ws, "welcome").await;
-        send(&mut ws, json!({"t": "voiceStart", "id": 1})).await;
-        entering.recv_timeout(Duration::from_secs(2)).unwrap();
-        send(&mut ws, json!({"t": "voiceStart", "id": 2})).await;
-        send(&mut ws, json!({"t": "ping", "id": 1})).await;
-        recv_kind(&mut ws, "pong").await;
-        std::thread::scope(|scope| {
-            let pausing = scope.spawn(|| f.host.set_paused(true));
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while !f.host.is_paused() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            assert!(f.host.is_paused());
-            release.send(()).unwrap();
-            pausing.join().unwrap();
-        });
-        f.host.set_paused(false);
-        send(&mut ws, json!({"t": "voiceStart", "id": 3})).await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !f.delegate.voice_requests.lock().unwrap().contains(&Some(3)) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(*f.delegate.voice_requests.lock().unwrap(), [Some(1), Some(3)]);
-    });
+    let before = code(&f);
+    f.host.stop();
+    f.host.start().unwrap();
+    assert_ne!(code(&f), before, "a code shown before phone control was turned off never works again");
 }

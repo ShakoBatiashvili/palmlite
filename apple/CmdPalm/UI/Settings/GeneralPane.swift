@@ -1,4 +1,3 @@
-import Speech
 import SwiftUI
 
 struct GeneralPane: View {
@@ -6,25 +5,18 @@ struct GeneralPane: View {
     @Environment(Preferences.self) private var preferences
     @Environment(Permissions.self) private var permissions
     @Environment(LoginItem.self) private var loginItem
-    @Environment(Updater.self) private var updater
 
     var body: some View {
         @Bindable var preferences = preferences
         Form {
             Section {
                 DescribedToggle(
-                    "Allow control from devices",
-                    detail: "Turn off to ignore input from all devices without disconnecting them.",
-                    isOn: Binding(get: { !host.paused }, set: { host.setPaused(!$0) })
-                )
-                .disabled(!host.isRunning)
-                DescribedToggle(
                     "Open at login",
-                    detail: "Start CmdPalm in the menu bar when you log in.",
+                    detail: "Start PalmLite in the menu bar when you log in. Phone control stays off until you turn it on.",
                     isOn: Binding(get: { loginItem.isEnabled }, set: { loginItem.set($0) })
                 )
                 if loginItem.needsApproval {
-                    LabeledContent("CmdPalm won’t open at login until you allow it in Login Items.") {
+                    LabeledContent("PalmLite won’t open at login until you allow it in Login Items.") {
                         Button("Open Login Items") { loginItem.openSettings() }
                     }
                     .font(.caption)
@@ -37,60 +29,90 @@ struct GeneralPane: View {
             Section("Permissions") {
                 PermissionRow(
                     title: "Accessibility",
-                    detail: "Lets CmdPalm move the pointer, click and type. Required.",
+                    detail: "Lets PalmLite move the pointer, click and type. Required.",
                     granted: permissions.canControl,
                     action: "Open Settings…"
                 ) { permissions.requestControl() }
                 if !permissions.canControl {
-                    Text("If CmdPalm is already listed and turned on, select it, remove it with the – button, then add it again. This can happen after updating to a differently signed build.")
+                    Text("If PalmLite is already listed and turned on, select it, remove it with the – button, then add it again. This happens after installing a newly built copy.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                PermissionRow(
-                    title: "Speech Recognition",
-                    detail: "Turns speech from your phone’s microphone into text. Optional.",
-                    granted: permissions.speech == .authorized,
-                    action: permissions.speech == .notDetermined ? "Allow…" : "Open Settings…"
-                ) { permissions.requestSpeech() }
             }
 
-            Section("Dictation") {
-                DescribedToggle(
-                    "Allow dictation from devices",
-                    detail: "Your phone streams microphone audio to this Mac, which transcribes it on the Mac. Speech is never sent anywhere else. Needs the encrypted connection from Phone Setup.",
-                    isOn: $preferences.voiceEnabled
-                )
-            }
-
-            AppFoldersSection()
-
-            Section("Updates") {
-                if updater.isConfigured {
-                    Toggle("Check for updates automatically", isOn: Binding(get: { updater.automaticallyChecks }, set: { updater.automaticallyChecks = $0 }))
-                    Toggle("Download and install updates automatically", isOn: Binding(get: { updater.automaticallyDownloads }, set: { updater.automaticallyDownloads = $0 }))
-                        .disabled(!updater.automaticallyChecks)
-                    LabeledContent {
-                        Button("Check Now") { updater.checkForUpdates() }
-                            .disabled(!updater.canCheck)
-                    } label: {
-                        Text("Version \(SystemInfo.appVersion)")
-                        if let last = updater.lastChecked {
-                            Text("Last checked \(last.formatted(.relative(presentation: .named)))")
-                        }
+            Section("Network") {
+                Picker(selection: $preferences.linkAddress) {
+                    ForEach(Preferences.LinkAddress.allCases) { option in
+                        Text(option.label(hostName: SystemInfo.bonjourHostName, addresses: host.pairing?.addresses ?? []))
+                            .tag(option)
                     }
-                } else {
-                    LabeledContent("Version \(SystemInfo.appVersion)") {
-                        Text("Updates are off in development builds.")
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Address in the QR codes")
+                        Text("The Bonjour name keeps working when the IP address changes. Some Android phones can’t open .local names; choose IP Address for them.")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                PortField()
             }
         }
         .settingsForm()
         .onAppear {
             loginItem.refresh()
             permissions.refresh()
+            host.refreshPairing()
         }
+    }
+}
+
+private struct PortField: View {
+    @Environment(HostController.self) private var host
+    @Environment(Preferences.self) private var preferences
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                TextField("Port", text: $text, prompt: Text(String(Preferences.defaultPort)))
+                    .labelsHidden()
+                    .frame(width: 70)
+                    .multilineTextAlignment(.trailing)
+                    .focused($focused)
+                    .onSubmit(apply)
+                if parsed != preferences.port {
+                    Button("Apply", action: apply).disabled(parsed == nil)
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Port")
+                Group {
+                    if host.preferredPortTaken, let port = host.port {
+                        Text("Port \(String(preferences.port)) is in use by another app, so PalmLite is using \(String(port)).")
+                    } else if parsed == nil, !text.isEmpty {
+                        Text("Use a number from 1024 to 65535.").foregroundStyle(.red)
+                    } else {
+                        Text("Phones connect on this port. Changing it changes the QR codes, and phones need the new address.")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .onAppear { text = String(preferences.port) }
+    }
+
+    private var parsed: Int? {
+        Int(text.trimmingCharacters(in: .whitespaces)).flatMap(Preferences.validPort)
+    }
+
+    private func apply() {
+        guard let port = parsed else { return }
+        preferences.port = port
+        focused = false
     }
 }

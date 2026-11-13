@@ -1,154 +1,109 @@
-# Security
+# Security (PalmLite)
 
-CmdPalm lets another device type and click on your Mac, so the bar for who may
-connect is high. This page describes how that works and how to report a
-problem.
+PalmLite lets a paired phone type and click on your Mac. It is a hardened,
+reduced fork of [CmdPalm](https://github.com/rahatsagor/CmdPalm) v0.8.0
+(commit `f2d757c`), built locally for one person's use. This page says what it
+protects against and what it does not. Every claim here was checked against
+the code by an independent review; the limits it found are listed below.
 
-## Reporting a vulnerability
+## What a paired phone can do
 
-Please report vulnerabilities privately through
-[GitHub security advisories](https://github.com/rahatsagor/CmdPalm/security/advisories/new)
-rather than in a public issue. Include the CmdPalm version, what an attacker
-needs (same network, a paired device, physical access), and steps to
-reproduce. You should hear back within a week.
+Move and click the pointer, scroll and pinch, press keys and shortcuts, type
+up to 4 KiB of text per message (with at most 16 KiB waiting to be typed),
+press media keys and set the volume. That is equivalent to someone using the
+Mac's keyboard and trackpad: **pairing a phone gives it that much control.**
+Nothing else exists on the wire. Shell commands, links, app launching,
+Shortcuts, system actions, the clipboard, voice, settings sync, and PIN or
+approval pairing were removed, and messages asking for them fail to parse
+before any code runs (see `docs/PROTOCOL.md`).
 
-Only the latest release receives fixes.
+## How it is protected
 
-## How devices are trusted
+- **Off by default.** The server only listens while **Phone control** is on
+  in the menu bar. It is off at every launch. It turns itself off whenever the
+  Mac wakes from sleep, and whenever the network fingerprint changes (each
+  IPv4 address with its subnet, and each routable IPv6 prefix, of the Wi-Fi
+  and Ethernet interfaces).
+- **Same network, IPv4 only.** The server listens on IPv4 only, and accepts
+  only peers inside the subnet of one of the Mac's own non-VPN interfaces (plus
+  loopback). IPv6, including AirDrop's link-local network, is never served.
+  VPN interfaces are recognised by name (`utun`, `ipsec`, `ppp`, `tun`, `tap`,
+  `wg`, `zt`, `feth`); peer-to-peer links (`awdl`, `llw`) are excluded too.
+  Refused connections are logged at most once a minute, with a count.
+- **Encrypted control channel only.** The WebSocket that carries input works
+  only over TLS. Plain HTTP serves nothing but a static setup page without
+  scripts and the certificate. The certificate authority is created on the
+  Mac and its key never leaves it. Name constraints limit it to `.local`,
+  `localhost` and the IPv4 ranges 10/8, 172.16/12, 192.168/16, 100.64/10
+  (carrier-grade NAT), 169.254/16 and 127/8, so it can't vouch for public
+  websites even if stolen. Compare the SHA-256 fingerprint on the phone with
+  the one in PalmLite.
+- **QR-code pairing only.** The code has 144 random bits and works once. A new
+  code is issued every time Phone control turns on, and every 10 minutes of
+  awake time after that. There is no PIN to guess and no approval prompt, so
+  another device on the network can't make anything appear on the Mac.
+- **Tokens.** A paired phone gets a random 256-bit token. The Mac stores only
+  its SHA-256 hash, bound to the device ID, and compares in constant time.
+  Removing a device revokes it at once; a device unused for 30 days is
+  forgotten and must pair again.
+- **Pause.** Input pauses automatically while the screen is locked (checked
+  when Phone control turns on, and on every lock and unlock), and can be
+  paused by hand at any time.
+- **Other web pages** can't drive PalmLite from a browser: the WebSocket
+  `Origin`, when sent, must be exactly `https://` plus the host and port, and
+  only local host names are answered, which blocks DNS rebinding.
+  `X-Forwarded-*` headers are never believed.
+- **Limits.** 64 KiB per WebSocket message, 4 KiB of text per message, 16 KiB
+  of text waiting to be typed per phone, 128 connections (16 per address),
+  and 5-second deadlines for the request head, the TLS handshake and the
+  first message.
 
-- **Pairing.** A device can pair in three ways:
-  - the single-use code in the QR code (144 bits of randomness),
-  - the six-digit PIN shown on the Mac,
-  - approval on the Mac, which shows a prompt you have to accept.
+## The app itself
 
-  PIN and approval can each be turned off in **Settings → Phone Setup**. The
-  code and PIN change every 10 minutes and after each pairing that uses
-  either of them. The PIN also changes after each lockout.
-- **Guessing.** The PIN only works while the Mac shows it in the CmdPalm menu
-  or settings, and for three minutes after, so nobody can try PINs while you
-  aren't pairing. After 5 wrong PINs an address is locked out, starting at
-  30 seconds and doubling up to 15 minutes. IPv6 addresses are counted per
-  /64 network, so one device can't dodge the lockout by switching addresses.
-  Wrong PINs are forgotten after an hour without any, so occasional typos
-  don't add up to longer lockouts. After 20 wrong PINs within a minute, from
-  any mix of addresses, pairing by PIN or approval pauses for everyone until
-  the minute has passed. The QR code is too long to guess, so it keeps
-  working during a lockout.
-- **Approval requests.** Each address (or IPv6 /64 network) can wait on one
-  request at a time. After 3 requests in a row are declined, left
-  unanswered or abandoned by the device, that address has to wait before
-  asking again, from 30 seconds up to 15 minutes. Device names and models
-  are shown without invisible formatting characters, so a request can't
-  disguise itself, and pressing Return never approves one.
-- **Remembered devices** receive a random token. The Mac stores only a SHA-256
-  hash of it, together with the device ID, in
-  `~/Library/Application Support/CmdPalm`. Removing a device in
-  **Settings → Devices** revokes its token, deletes the phone settings kept
-  for it and disconnects it immediately.
-- **Other websites** can't drive CmdPalm from a browser on your network: the
-  server rejects WebSocket connections whose `Origin` doesn't match its own
-  address, and answers only requests addressed to names public DNS can't
-  serve, which blocks DNS rebinding: an IP address, `localhost`, a name
-  without dots, a name under `.local`, `.home.arpa` or `.internal`, or the
-  custom address you set on the Mac.
-- **Connection limits.** Each address (or IPv6 /64 network) can hold at most
-  16 connections, and idle connections are closed and recycled, so another
-  device on the network can't use up the connections your phone needs. An
-  allowed proxy on the Mac may hold up to 64, since it connects for every
-  phone that uses it.
+- **No updates, no network calls of its own.** Sparkle was removed. PalmLite
+  contacts nothing on the internet; new versions are built from this
+  repository by hand.
+- **No entitlements.** The hardened runtime is on, with no exceptions (no
+  Apple Events, no disabled library validation). The app is not sandboxed,
+  because posting input events requires Accessibility permission.
+- **Ad-hoc signed, built locally.** No signing key exists anywhere. macOS
+  ties the Accessibility permission to this exact build, so after a rebuild
+  you grant it again (System Settings → Privacy & Security → Accessibility).
+  Because the app is built on your Mac, it carries no quarantine flag and
+  Gatekeeper's checks never need to be bypassed.
+- **Build-time supply chain.** Rust crates come from crates.io pinned by
+  `Cargo.lock` (`cargo build --locked`); `cargo audit` reports no known
+  vulnerabilities (one unmaintained build-time crate, `basic-toml`, used by
+  the UniFFI binding generator). The phone client's npm packages are pinned
+  by `bun.lock` and installed with `--ignore-scripts`, so no package runs code
+  during install. Bun is pinned by version and by the SHA-256 of both its
+  download and its binary (`scripts/fetch-bun.sh`); the build scripts refuse
+  to run with any other copy. Build tools still execute when you build, and
+  Xcode's script sandbox is off for the core and web build phases.
 
-## Network
+## What it does not protect against
 
-CmdPalm listens on one port (8790 by default) on your local network. That
-port speaks both HTTP and HTTPS.
+- **A stolen or compromised paired phone** controls the Mac while Phone
+  control is on and the screen is unlocked. Remove the device in Settings →
+  Devices, or turn Phone control off.
+- **Software already running on the Mac** as your user can read the token
+  hashes and the CA key in `~/Library/Application Support/PalmLite`, post
+  input events itself if it has Accessibility permission, or relay traffic
+  through loopback (an `ssh -R` tunnel or a local proxy counts as local).
+- **Networks that look identical.** A different network with the same IPv4
+  address, subnet and IPv6 prefixes (for example two IPv6-less routers with
+  factory settings) isn't detected as a change unless the Mac slept in
+  between. A pairing code or token is still required there.
+- **A VPN with an unusual interface name**, or a router that rewrites
+  forwarded traffic to its own LAN address, would count as the local network.
+  Pairing is still required.
+- **Denial of service on the LAN.** Someone on the same network can occupy
+  the connection slots and keep new phones from connecting while they do.
+- **First-time setup over plain HTTP.** Someone actively intercepting your
+  Wi-Fi during setup could swap the certificate. Compare the fingerprint
+  before trusting it, or send the certificate from the Mac with AirDrop
+  (Settings → Phone Setup → Share…).
+- **Bugs in this code.** It was reviewed and tested, not formally audited.
 
-- **HTTP** is the default because phones can open it without any setup. On
-  HTTP, anyone who can watch your Wi-Fi traffic could see what you type, and
-  could copy a remembered device's token and use it to connect as that
-  device until you remove it. Use HTTP only on networks you trust, and
-  remove any device you no longer use. The phone shows **Not encrypted**
-  while it is connected over HTTP.
-- **HTTPS** uses a certificate authority created on your Mac the first time
-  CmdPalm runs. Its private key never leaves the Mac. The authority is
-  limited by name constraints to local addresses, so even if it were stolen
-  it could not be used to impersonate public websites. Install it on your
-  phone from **Settings → Phone Setup → Encrypted Connection**, and compare
-  the SHA-256 fingerprint shown there if you want to be sure. The
-  [encrypted connection guide](https://cmdpalm.app/docs/encrypted-connection/)
-  walks through installing, checking and removing it.
-- **A reverse proxy on the Mac** is ignored unless you turn on **Accept
-  connections through a proxy on this Mac** in **Settings → Advanced**. With
-  it on, CmdPalm believes the `X-Forwarded-For`, `X-Forwarded-Proto` and
-  `X-Forwarded-Host` headers on connections from the Mac itself, so each
-  phone behind the proxy keeps its own address and lockouts. Devices on the
-  network can't use these headers, and browsers can't add them to the
-  requests CmdPalm answers, but another program on the Mac could claim a
-  different address for itself. It still needs the code, the PIN or your
-  approval, within the same limits. If your proxy makes CmdPalm reachable
-  from the internet, turn off **Allow devices to ask to pair**.
-
-There are no accounts, no analytics and no cloud relay. CmdPalm contacts
-GitHub to check for updates, and nothing else. Voice typing is transcribed on
-the Mac itself; if on-device recognition isn't available for a language,
-voice typing is unavailable rather than sent to a server.
-
-## What a paired device can do
-
-A paired device can do anything you can do with a keyboard and mouse. Beyond
-that:
-
-- **Shell commands** from deck buttons are off until you allow them in
-  **Settings → Deck**, and turning them on asks for confirmation.
-- **Links** from deck buttons can't open `javascript:` or `data:` URLs.
-  `file:` links can run programs, so they work only while shell commands are
-  allowed.
-- **The clipboard** is only sent to a phone when that phone asks for it, and
-  never when it holds something marked as concealed, such as a password
-  copied from a password manager. When text is sent as a paste, CmdPalm puts
-  it on the clipboard briefly and then restores what was there, marked so
-  clipboard managers skip both.
-- macOS **Secure Input** (password fields, for example) blocks typed text.
-  CmdPalm tells the phone when that happens instead of working around it.
-
-**Pause** in the menu bar panel stops all input immediately, including text
-still being typed, deck buttons that are still running and shell commands
-they started. While paused, a device can't run actions, read or set the
-clipboard, or start voice input. Active dictation is cancelled, connected
-phones release their microphones, and late results from cancelled dictation
-are discarded. Turning off dictation also cancels every active stream.
-Apps and Shortcuts that a button already
-opened keep running, as if you had opened them yourself.
-
-Device backup files contain the phone's settings and custom keyboard
-definitions. Pairing tokens and device identity are excluded; restoring a
-backup preserves the destination device's name and pairing choice.
-
-## Updates
-
-Updates are delivered with [Sparkle](https://sparkle-project.org). Both the
-update feed and every update archive are signed with an EdDSA key held only by
-the release workflow, and the app refuses updates that fail either check.
-
-CmdPalm is not notarized by Apple. Releases are built on GitHub Actions from
-the tagged source, signed with the same self-signed certificate every time
-and with the hardened runtime turned on, and `SHA256SUMS` is attached to
-every release.
-
-Every release file also has a signed
-[build attestation](https://github.com/rahatsagor/CmdPalm/attestations). It
-proves the file was built by this repository's release workflow, and from
-which commit. To check a download, install the [GitHub CLI](https://cli.github.com)
-and run:
-
-```sh
-gh attestation verify CmdPalm.dmg --repo rahatsagor/CmdPalm
-```
-
-An attestation shows where a file came from, not that the code is free of
-bugs. Version 0.2.0 and earlier don't have one.
-
-## Logs
-
-Logs in `~/Library/Logs/CmdPalm` record connections, errors and timing. They
-never contain typed text, dictation, clipboard contents or deck button
-contents.
+Logs in `~/Library/Logs/PalmLite` record connections and errors, never typed
+text.

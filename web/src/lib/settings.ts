@@ -1,8 +1,12 @@
+// Settings kept on this device only. Nothing here is sent to the Mac except
+// the device name and whether to remember the pairing, in the hello message.
+
 import { reactive, watch } from 'vue'
-import type { Action, TextMode } from './protocol'
+import type { TextMode } from './protocol'
+import { isShortcut, type Shortcut } from './shortcuts'
 
 export type GestureSlot = 'left' | 'right' | 'up' | 'down' | 'tap' | 'pinchIn' | 'pinchOut'
-export type GestureMap = Record<GestureSlot, Action | null>
+export type GestureMap = Record<GestureSlot, Shortcut | null>
 
 export interface Settings {
   version: 1
@@ -31,7 +35,7 @@ export interface Settings {
   threeFingerDrag: boolean
   threeFinger: GestureMap
   fourFinger: GestureMap
-  keyboard: 'auto' | 'mac' | 'custom' | 'phone'
+  keyboard: 'auto' | 'mac' | 'phone'
   functionRow: 'media' | 'function'
   /** On a phone held upright, the Mac keyboard fills the screen turned on its side. */
   sidewaysKeyboard: boolean
@@ -40,8 +44,6 @@ export interface Settings {
   keyRepeat: boolean
   textMode: TextMode
   liveTyping: boolean
-  /** Deck button size on this device, relative to a phone held upright. */
-  deckButtonSize: number
   haptics: boolean
   /** A tap felt on each key press. */
   keyHaptics: boolean
@@ -52,12 +54,9 @@ export interface Settings {
   deviceName: string
   showAdvanced: boolean
   tab: Tab
-  deckPage: string
 }
 
-export type Tab = 'trackpad' | 'keyboard' | 'deck' | 'apps' | 'media'
-
-const sys = (name: Extract<Action, { kind: 'system' }>['name']): Action => ({ kind: 'system', name })
+export type Tab = 'trackpad' | 'keyboard' | 'media'
 
 export function defaultSettings(): Settings {
   return {
@@ -84,24 +83,24 @@ export function defaultSettings(): Settings {
     smartZoom: false,
     threeFingerDrag: false,
     threeFinger: {
-      up: sys('missionControl'),
-      down: sys('appExpose'),
+      up: 'missionControl',
+      down: 'appExpose',
       // Swiping left reveals the space to the right, as on a Mac trackpad.
-      left: sys('spaceRight'),
-      right: sys('spaceLeft'),
-      tap: { kind: 'mouse', button: 'middle' },
+      left: 'spaceRight',
+      right: 'spaceLeft',
+      tap: 'middleClick',
       pinchIn: null,
       pinchOut: null,
     },
     fourFinger: {
-      up: sys('launchpad'),
-      down: sys('showDesktop'),
-      left: sys('nextTab'),
-      right: sys('previousTab'),
+      up: null,
+      down: 'showDesktop',
+      left: 'nextTab',
+      right: 'previousTab',
       tap: null,
-      // As on a Mac trackpad: thumb and three fingers.
-      pinchIn: sys('launchpad'),
-      pinchOut: sys('showDesktop'),
+      pinchIn: null,
+      // As on a Mac trackpad: thumb and three fingers spread apart.
+      pinchOut: 'showDesktop',
     },
     keyboard: 'auto',
     functionRow: 'media',
@@ -110,7 +109,6 @@ export function defaultSettings(): Settings {
     keyRepeat: true,
     textMode: 'unicode',
     liveTyping: true,
-    deckButtonSize: 1,
     haptics: true,
     keyHaptics: true,
     theme: 'system',
@@ -120,14 +118,10 @@ export function defaultSettings(): Settings {
     deviceName: '',
     showAdvanced: false,
     tab: 'trackpad',
-    deckPage: '',
   }
 }
 
-const KEY = 'cmdpalm.settings'
-
-/** Smaller would make buttons on a phone narrower than a comfortable tap. */
-export const DECK_SIZE = { min: 0.7, max: 1.6 } as const
+const KEY = 'palmlite.settings'
 
 const clamp = (value: unknown, lo: number, hi: number, fallback: number) =>
   typeof value === 'number' && Number.isFinite(value) ? Math.min(hi, Math.max(lo, value)) : fallback
@@ -139,12 +133,12 @@ const CHOICES: Partial<Record<keyof Settings, readonly string[]>> = {
   scrollStripSide: ['right', 'left'],
   scrollStripWidth: ['normal', 'wide', 'wider'],
   pinchStyle: ['smooth', 'keys'],
-  keyboard: ['auto', 'mac', 'custom', 'phone'],
+  keyboard: ['auto', 'mac', 'phone'],
   functionRow: ['media', 'function'],
   sidewaysTurn: ['left', 'right'],
-  textMode: ['unicode', 'keystrokes', 'paste'],
+  textMode: ['unicode', 'keystrokes'],
   theme: ['system', 'dark', 'light'],
-  tab: ['trackpad', 'keyboard', 'deck', 'apps', 'media'],
+  tab: ['trackpad', 'keyboard', 'media'],
 }
 
 /** Merge stored values over defaults, dropping anything malformed. */
@@ -159,12 +153,12 @@ export function migrate(raw: unknown): Settings {
     if (value === undefined || typeof value !== typeof fallback) continue
     if (CHOICES[key] && !CHOICES[key].includes(value as string)) continue
     if (fallback !== null && typeof fallback === 'object') {
-      // Gesture maps: keep known slots only.
+      // Gesture maps: keep known slots holding a known shortcut or nothing.
       if (value === null) continue
       const map = { ...(fallback as GestureMap) }
       for (const slot of Object.keys(map) as GestureSlot[]) {
-        const action = (value as Record<string, unknown>)[slot]
-        if (action === null || (action && typeof action === 'object' && 'kind' in action)) map[slot] = action as Action | null
+        const shortcut = (value as Record<string, unknown>)[slot]
+        if (shortcut === null || isShortcut(shortcut)) map[slot] = shortcut
       }
       ;(out as unknown as Record<string, unknown>)[key] = map
     } else {
@@ -174,11 +168,7 @@ export function migrate(raw: unknown): Settings {
   out.pointerSpeed = clamp(out.pointerSpeed, 0.2, 4, defaults.pointerSpeed)
   out.pointerAcceleration = clamp(out.pointerAcceleration, 0, 1, defaults.pointerAcceleration)
   out.scrollSpeed = clamp(out.scrollSpeed, 0.2, 4, defaults.scrollSpeed)
-  out.deckButtonSize = clamp(out.deckButtonSize, DECK_SIZE.min, DECK_SIZE.max, defaults.deckButtonSize)
-  // Up to 0.3.0, one setting held both the side and whether the strip showed.
-  const legacy = (raw as { scrollRail?: unknown }).scrollRail
-  if (stored.scrollStrip === undefined && legacy === 'off') out.scrollStrip = 'off'
-  if (stored.scrollStripSide === undefined && legacy === 'left') out.scrollStripSide = 'left'
+  out.deviceName = out.deviceName.slice(0, 40)
   return out
 }
 
@@ -221,7 +211,7 @@ export function resetSettings(section?: (keyof Settings)[]) {
   const defaults = defaultSettings()
   const keys = section ?? (Object.keys(defaults) as (keyof Settings)[])
   for (const key of keys) {
-    if (key === 'deviceName' || key === 'tab' || key === 'deckPage') continue
+    if (key === 'deviceName' || key === 'tab') continue
     ;(settings as unknown as Record<string, unknown>)[key] = structuredClone(defaults[key])
   }
 }

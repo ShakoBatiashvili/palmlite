@@ -329,14 +329,12 @@ pub enum Input {
     ReleaseAll,
 }
 
-/// Stops long-running work (typing, deck sequences) without waiting for the
-/// engine queue, which may be blocked behind that very work.
+/// Stops long-running work (typing) without waiting for the engine queue,
+/// which may be blocked behind that very work.
 #[derive(Debug, Default)]
 pub struct Interrupts {
     paused: AtomicBool,
     ended: Mutex<HashSet<SessionId>>,
-    /// Bumped when shell commands are turned off.
-    shell_stops: std::sync::atomic::AtomicU64,
 }
 
 impl Interrupts {
@@ -359,15 +357,6 @@ impl Interrupts {
 
     pub fn should_stop(&self, session: SessionId) -> bool {
         self.paused() || self.ended.lock().unwrap_or_else(|p| p.into_inner()).contains(&session)
-    }
-
-    /// Stop the shell commands running now; ones started later carry on.
-    pub fn stop_shell_commands(&self) {
-        self.shell_stops.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub fn shell_stops(&self) -> u64 {
-        self.shell_stops.load(Ordering::SeqCst)
     }
 }
 

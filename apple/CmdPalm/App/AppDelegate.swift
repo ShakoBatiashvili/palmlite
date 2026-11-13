@@ -22,9 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let model = model
         model.permissions.startMonitoring()
-        model.host.onApprovalsChanged = { ApprovalPanel.update() }
-        model.host.start()
-        model.updater.start()
+        // Phone control stays off until the person turns it on, including
+        // when PalmLite opens at login.
 
         #if DEBUG
         if showDebugWindows() { return }
@@ -91,7 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // A copy that was quitting when this one opened still shows up while
         // it shuts down, which takes about a second. If it goes, this copy
-        // carries on, so quitting and reopening never leaves CmdPalm closed.
+        // carries on, so quitting and reopening never leaves PalmLite closed.
         let deadline = Date().addingTimeInterval(2)
         while isAlive(other.processIdentifier), Date() < deadline {
             usleep(50_000)

@@ -1,33 +1,23 @@
 <script setup lang="ts">
-import { ChevronRight, Copy, Download, Lock, LockOpen, LogOut, Maximize, Minimize, RotateCcw, Unplug } from '@lucide/vue'
+import { Download, Lock, LockOpen, LogOut, Maximize, Minimize, RotateCcw, Unplug } from '@lucide/vue'
 import { computed, ref } from 'vue'
-import { appNames } from '@/lib/apps'
-import { describe } from '@/lib/actions'
-import { disconnect, labels, state } from '@/lib/connection'
-import { actionProblem, clone } from '@/lib/deck'
+import { disconnect, state } from '@/lib/connection'
 import { deviceModel } from '@/lib/device'
 import { canFullscreen, display, install, installHint, toggleFullscreen } from '@/lib/display'
 import { hapticsSupported, switchOnly } from '@/lib/haptics'
-import type { Action } from '@/lib/protocol'
-import { lazy } from '@/lib/reload'
-import { DECK_SIZE, resetSettings, settings, type GestureMap, type GestureSlot } from '@/lib/settings'
+import { resetSettings, settings, type GestureMap, type GestureSlot } from '@/lib/settings'
+import { isShortcut, SHORTCUT_NAMES, SHORTCUTS } from '@/lib/shortcuts'
 import { wakeLockSupported } from '@/lib/wakeLock'
-import ActionEditor from './ActionEditor.vue'
 import RangeRow from './RangeRow.vue'
 import Segmented from './Segmented.vue'
 import Sheet from './Sheet.vue'
 import Toggle from './Toggle.vue'
-
-const CopySettingsSheet = lazy(() => import('./CopySettingsSheet.vue'))
-const BackupSheet = lazy(() => import('./BackupSheet.vue'))
 
 const emit = defineEmits<{ close: [] }>()
 
 const secure = computed(() => location.protocol === 'https:')
 const confirmForget = ref(false)
 const confirmReset = ref(false)
-const showCopy = ref(false)
-const showBackup = ref(false)
 
 const SLOTS: { slot: GestureSlot; label: string }[] = [
   { slot: 'up', label: 'Swipe up' },
@@ -39,23 +29,12 @@ const SLOTS: { slot: GestureSlot; label: string }[] = [
   { slot: 'pinchOut', label: 'Spread apart' },
 ]
 
-const gesture = ref<{ fingers: 3 | 4; slot: GestureSlot; label: string; draft: Action | null } | null>(null)
-const gestureProblem = computed(() => (gesture.value?.draft ? actionProblem(gesture.value.draft) : ''))
-
 function mapFor(fingers: 3 | 4): GestureMap {
   return fingers === 3 ? settings.threeFinger : settings.fourFinger
 }
 
-function editGesture(fingers: 3 | 4, slot: GestureSlot, label: string) {
-  const current = mapFor(fingers)[slot]
-  gesture.value = { fingers, slot, label, draft: current ? clone(current) : null }
-}
-
-function saveGesture() {
-  const g = gesture.value
-  if (!g || gestureProblem.value) return
-  mapFor(g.fingers)[g.slot] = g.draft
-  gesture.value = null
+function setGesture(fingers: 3 | 4, slot: GestureSlot, value: string) {
+  mapFor(fingers)[slot] = isShortcut(value) ? value : null
 }
 
 function forget() {
@@ -79,7 +58,7 @@ const times = (v: number) => `${v.toFixed(1)}×`
         <div class="min-w-0 flex-1">
           <div class="truncate text-[16px] font-semibold">{{ state.hostName || 'Mac' }}</div>
           <div class="text-[13px] text-muted">
-            CmdPalm {{ state.hostVersion }} · {{ state.status === 'connected' ? `${state.latency || '<1'} ms` : 'offline' }}
+            PalmLite {{ state.hostVersion }} · {{ state.status === 'connected' ? `${state.latency || '<1'} ms` : 'offline' }}
           </div>
         </div>
         <span class="flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[12px] font-medium" :class="secure ? 'bg-good/15 text-good' : 'bg-warn/15 text-warn'">
@@ -87,10 +66,6 @@ const times = (v: number) => `${v.toFixed(1)}×`
           {{ secure ? 'Encrypted' : 'Not encrypted' }}
         </span>
       </div>
-      <p v-if="!secure" class="pb-2 text-[13px] leading-snug text-muted">
-        Others on this Wi-Fi could see what you type. To set up the encrypted connection, open CmdPalm’s settings on the Mac and
-        choose <b>Phone Setup → Encrypted Connection</b>. Dictation and some phone features need it too.
-      </p>
     </section>
 
     <Toggle v-model="settings.showAdvanced" label="Show advanced settings" class="px-1" />
@@ -199,17 +174,22 @@ const times = (v: number) => `${v.toFixed(1)}×`
       <h3 class="section">Gestures</h3>
       <section v-for="fingers in [3, 4] as const" :key="fingers" class="card mb-3">
         <div class="pt-2 pb-1 text-[13px] font-medium text-muted">{{ fingers === 3 ? 'Three' : 'Four' }} fingers</div>
-        <button
+        <label
           v-for="s in SLOTS"
           :key="s.slot"
-          type="button"
-          class="flex min-h-11 w-full items-center gap-2 border-t border-line text-left first-of-type:border-t-0"
-          @click="editGesture(fingers, s.slot, `${fingers === 3 ? 'Three' : 'Four'}-finger ${s.label.toLowerCase()}`)"
+          class="flex min-h-11 w-full items-center gap-2 border-t border-line first-of-type:border-t-0"
         >
           <span class="flex-1 text-[15px]">{{ s.label }}</span>
-          <span class="max-w-[55%] truncate text-[14px] text-muted">{{ describe(mapFor(fingers)[s.slot], labels, appNames) }}</span>
-          <ChevronRight :size="16" class="shrink-0 text-faint" />
-        </button>
+          <select
+            class="max-w-[55%] truncate bg-transparent py-2 text-right text-[14px] text-muted outline-none focus-visible:text-accent"
+            :value="mapFor(fingers)[s.slot] ?? ''"
+            :aria-label="`${fingers === 3 ? 'Three' : 'Four'}-finger ${s.label.toLowerCase()}`"
+            @change="setGesture(fingers, s.slot, ($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">Nothing</option>
+            <option v-for="name in SHORTCUT_NAMES" :key="name" :value="name">{{ SHORTCUTS[name].label }}</option>
+          </select>
+        </label>
       </section>
     </template>
 
@@ -221,7 +201,6 @@ const times = (v: number) => `${v.toFixed(1)}×`
         :options="[
           { value: 'auto', label: 'Automatic' },
           { value: 'mac', label: 'Mac' },
-          { value: 'custom', label: 'Custom' },
           { value: 'phone', label: 'Type' },
         ]"
       />
@@ -256,19 +235,10 @@ const times = (v: number) => `${v.toFixed(1)}×`
         :options="[
           { value: 'unicode', label: 'Characters' },
           { value: 'keystrokes', label: 'Key presses' },
-          { value: 'paste', label: 'Paste' },
         ]"
       />
       <p v-if="settings.showAdvanced" class="pb-2 text-[13px] leading-snug text-muted">
-        Characters works almost everywhere. Use Key presses for games and remote desktops, or Paste for very long text.
-      </p>
-    </section>
-
-    <h3 class="section">Deck</h3>
-    <section class="card">
-      <RangeRow v-model="settings.deckButtonSize" label="Button size" :min="DECK_SIZE.min" :max="DECK_SIZE.max" :step="0.1" :format="pct" />
-      <p class="pb-2 text-[13px] leading-snug text-muted">
-        Smaller buttons fit more on a page. Wider screens, like a phone turned sideways, show more columns.
+        Characters works almost everywhere. Use Key presses for games and remote desktops.
       </p>
     </section>
 
@@ -315,15 +285,13 @@ const times = (v: number) => `${v.toFixed(1)}×`
       <Toggle
         v-model="settings.keepAwake"
         label="Keep screen on"
-        :hint="wakeLockSupported ? 'While connected to the Mac.' : secure ? 'Not available in this browser.' : 'Needs the encrypted connection.'"
+        :hint="wakeLockSupported ? 'While connected to the Mac.' : 'Not available in this browser.'"
         :disabled="!wakeLockSupported"
       />
       <Toggle v-model="settings.rememberDevice" label="Remember this device" hint="Turn off on shared devices. Applies on the next connection." />
     </section>
 
     <section class="mt-5 flex flex-col gap-2">
-      <button type="button" class="action" @click="showCopy = true"><Copy :size="17" /> Copy settings from another device</button>
-      <button type="button" class="action" @click="showBackup = true"><Download :size="17" /> Back up or restore this device</button>
       <button type="button" class="action" @click="((confirmReset = !confirmReset), (confirmForget = false))">
         <RotateCcw :size="17" /> Reset settings on this device
       </button>
@@ -336,33 +304,11 @@ const times = (v: number) => `${v.toFixed(1)}×`
     </section>
 
     <p class="py-6 text-center text-[12px] text-faint">
-      <a href="https://cmdpalm.app" target="_blank" rel="noopener" class="underline-offset-2 hover:underline">CmdPalm</a>
-      is free and open source under the
-      <a href="https://github.com/rahatsagor/CmdPalm/blob/main/LICENSE" target="_blank" rel="noopener" class="underline-offset-2 hover:underline">GNU AGPL v3</a>.
+      PalmLite is a modified version of
+      <a href="https://github.com/rahatsagor/CmdPalm" target="_blank" rel="noopener noreferrer" class="underline-offset-2 hover:underline">CmdPalm</a>,
+      free software under the
+      <a href="https://github.com/rahatsagor/CmdPalm/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" class="underline-offset-2 hover:underline">GNU AGPL v3</a>.
     </p>
-
-    <CopySettingsSheet v-if="showCopy" @close="showCopy = false" />
-    <BackupSheet v-if="showBackup" @close="showBackup = false" />
-
-    <Sheet v-if="gesture" :title="gesture.label" @close="gesture = null">
-      <template #actions>
-        <button
-          type="button"
-          class="h-8 rounded-full bg-accent px-4 text-[14px] font-semibold text-accent-text disabled:opacity-40"
-          :disabled="!!gestureProblem"
-          @click="saveGesture"
-        >
-          Save
-        </button>
-      </template>
-      <Toggle
-        :model-value="gesture.draft !== null"
-        label="Enabled"
-        @update:model-value="(on) => gesture && (gesture.draft = on ? { kind: 'system', name: 'missionControl' } : null)"
-      />
-      <ActionEditor v-if="gesture.draft" v-model="gesture.draft" class="mt-2" />
-      <p v-if="gestureProblem" class="mt-2 text-[13px] text-bad">{{ gestureProblem }}</p>
-    </Sheet>
   </Sheet>
 </template>
 

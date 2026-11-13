@@ -31,18 +31,18 @@ enum SystemInfo {
     static var dataDirectory: URL {
         if isRunningTests {
             return FileManager.default.temporaryDirectory
-                .appending(path: "CmdPalm-tests-\(ProcessInfo.processInfo.processIdentifier)", directoryHint: .isDirectory)
+                .appending(path: "PalmLite-tests-\(ProcessInfo.processInfo.processIdentifier)", directoryHint: .isDirectory)
         }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appending(path: "Library/Application Support")
-        return base.appending(path: "CmdPalm", directoryHint: .isDirectory)
+        return base.appending(path: "PalmLite", directoryHint: .isDirectory)
     }
 
     static var logDirectory: URL {
-        URL(fileURLWithPath: NSHomeDirectory()).appending(path: "Library/Logs/CmdPalm", directoryHint: .isDirectory)
+        URL(fileURLWithPath: NSHomeDirectory()).appending(path: "Library/Logs/PalmLite", directoryHint: .isDirectory)
     }
 
-    static var logFile: URL { logDirectory.appending(path: "CmdPalm.log") }
+    static var logFile: URL { logDirectory.appending(path: "PalmLite.log") }
 
     static var webRoot: URL? {
         guard let url = Bundle.main.resourceURL?.appending(path: "web", directoryHint: .isDirectory),
@@ -80,7 +80,7 @@ enum SystemInfo {
         guard let size = try? manager.attributesOfItem(atPath: logFile.path)[.size] as? Int, size > 2_000_000 else {
             return false
         }
-        let previous = logDirectory.appending(path: "CmdPalm.previous.log")
+        let previous = logDirectory.appending(path: "PalmLite.previous.log")
         try? manager.removeItem(at: previous)
         return (try? manager.moveItem(at: logFile, to: previous)) != nil
     }

@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onDeactivated, reactive, ref, watch } from 'vue'
-import { pointer, runAction, state } from '@/lib/connection'
+import { pointer, state } from '@/lib/connection'
 import { GestureRecognizer, type Direction, type GestureHandler } from '@/lib/gestures'
 import { haptic, holdPointer } from '@/lib/haptics'
 import { onPageHidden } from '@/lib/heldPointers'
-import { beginPointerGesture, buttonDown, buttonUp, click, tap } from '@/lib/input'
+import { beginPointerGesture, buttonDown, buttonUp, click, pressShortcut, tap } from '@/lib/input'
 import { Key } from '@/lib/keys'
 import { layout } from '@/lib/layout'
 import { PointerGain } from '@/lib/pointerGain'
@@ -37,11 +37,8 @@ const scrollScale = () => settings.scrollSpeed * 1.6
 const scrollSign = () => (settings.naturalScroll ? 1 : -1)
 
 function runGesture(map: GestureMap, slot: keyof GestureMap) {
-  const action = map[slot]
-  if (!action) return
-  void runAction(action).then((result) => {
-    if (!result.ok && result.message) haptic('error')
-  })
+  const shortcut = map[slot]
+  if (shortcut) pressShortcut(shortcut)
 }
 
 const handler: GestureHandler = {

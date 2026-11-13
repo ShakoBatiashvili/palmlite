@@ -1,15 +1,13 @@
 import AppKit
 import ApplicationServices
 import Observation
-import Speech
 
-/// Tracks the privacy permissions CmdPalm depends on.
+/// Tracks the Accessibility permission PalmLite depends on.
 @MainActor
 @Observable
 final class Permissions {
-    /// Accessibility, which lets CmdPalm post keyboard and mouse events.
+    /// Accessibility, which lets PalmLite post keyboard and mouse events.
     private(set) var canControl = Permissions.isTrusted()
-    private(set) var speech = SFSpeechRecognizer.authorizationStatus()
 
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored private var timer: Timer?
@@ -24,7 +22,7 @@ final class Permissions {
 
     func startMonitoring() {
         guard timer == nil else { return }
-        // There is no notification for these; polling is cheap.
+        // There is no notification for this; polling is cheap.
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
@@ -39,35 +37,20 @@ final class Permissions {
 
     func refresh() {
         let control = Self.isTrusted()
-        let speech = SFSpeechRecognizer.authorizationStatus()
-        guard control != canControl || speech != self.speech else { return }
+        guard control != canControl else { return }
         canControl = control
-        self.speech = speech
         onChange?()
     }
 
     /// Shows the system prompt (first time) and opens the Accessibility list.
     func requestControl() {
-        // Adds CmdPalm to the Accessibility list so there is a switch to turn
+        // Adds PalmLite to the Accessibility list so there is a switch to turn
         // on. Its answer can be stale, like CGPreflightPostEventAccess.
         _ = CGRequestPostEventAccess()
         if !Self.isTrusted() {
             Self.openSettings("Privacy_Accessibility")
         }
         refresh()
-    }
-
-    func requestSpeech() {
-        switch speech {
-        case .notDetermined:
-            SFSpeechRecognizer.requestAuthorization { [weak self] _ in
-                Task { @MainActor in self?.refresh() }
-            }
-        case .denied, .restricted:
-            Self.openSettings("Privacy_SpeechRecognition")
-        default:
-            break
-        }
     }
 
     static func openSettings(_ anchor: String) {

@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "CmdPalm",
-  "short_name": "CmdPalm",
-  "description": "Use your phone as a trackpad, keyboard and button deck for your Mac.",
+  "name": "PalmLite",
+  "short_name": "PalmLite",
+  "description": "Use your phone as a trackpad, keyboard and media remote for your Mac.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

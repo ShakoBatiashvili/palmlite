@@ -1,284 +1,135 @@
 import SwiftUI
 
+/// The two QR codes a phone needs: the certificate setup page, scanned once
+/// per phone, then the one-time pairing link. While phone control is off it
+/// explains that and offers to turn it on.
 struct PairingCard: View {
     @Environment(HostController.self) private var host
-    var qrSize: CGFloat = 176
+    var qrSize: CGFloat = 116
 
     var body: some View {
-        VStack(spacing: 12) {
-            if let pairing = host.pairing, host.isRunning, pairing.addresses.isEmpty, host.preferences.linkAddress != .custom {
-                NoNetworkPlaceholder()
-                    .frame(height: qrSize)
-            } else if let pairing = host.pairing, host.isRunning {
-                QRCodeView(text: pairing.link, size: qrSize)
-                Text("Scan with your phone’s camera")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                VStack(spacing: 0) {
-                    if host.preferences.allowPin {
-                        PinRow(pin: pairing.pin, expiry: host.pairingExpiry) { host.renewPairing() }
-                        Divider().padding(.horizontal, 12)
-                    }
-                    AddressRow(address: pairing.address)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
+        Group {
+            if let pairing = host.pairing, host.isRunning {
+                if pairing.addresses.isEmpty {
+                    NoNetworkPlaceholder()
+                        .padding(.vertical, 16)
+                } else {
+                    steps(pairing)
                 }
-                .cardBackground()
-                LinkAddressPicker(pairing: pairing)
             } else {
                 ServerStatusPlaceholder()
-                    .frame(height: qrSize)
+                    .padding(.vertical, 16)
             }
         }
         .frame(maxWidth: .infinity)
     }
-}
 
-private struct PinRow: View {
-    let pin: String
-    let expiry: Date
-    let renew: () -> Void
-
-    var body: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Or enter this PIN")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(Self.format(pin))
-                    .font(.system(size: 22, weight: .semibold, design: .monospaced))
-                    .textSelection(.enabled)
+    private func steps(_ pairing: PairingInfo) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            PairingStep(number: 1, title: "Install certificate (once)") {
+                QRCodeView(text: pairing.setupLink, size: qrSize, label: "Certificate setup QR code")
+            } detail: {
+                Text("Scan with the phone’s camera and follow the page to install and trust this Mac’s certificate.")
             }
-            // Not on the selectable text itself: on macOS 27, reading that
-            // label recursed until the app ran out of stack.
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("PIN \(pin.map(String.init).joined(separator: " "))")
-            .accessibilityAddTraits(.isStaticText)
-            Spacer(minLength: 8)
-            countdown
-            Button(action: renew) {
-                Image(systemName: "arrow.clockwise")
-                    .fontWeight(.medium)
+            .padding(12)
+            if !pairing.caFingerprint.isEmpty {
+                FingerprintView(fingerprint: pairing.caFingerprint)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
             }
-            .buttonStyle(.borderless)
-            .help("Make a new QR code and PIN")
-            .accessibilityLabel("New QR code and PIN")
+            Divider()
+                .padding(.horizontal, 12)
+            PairingStep(number: 2, title: "Pair") {
+                QRCodeView(text: pairing.link, size: qrSize, label: "Pairing QR code")
+            } detail: {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Then scan this code to connect the phone.")
+                    HStack(spacing: 4) {
+                        Text("Expires in")
+                        countdown
+                    }
+                    .accessibilityElement(children: .combine)
+                    Button("New Code") { host.renewPairing() }
+                        .controlSize(.small)
+                        .help("Make a new pairing code now")
+                }
+            }
+            .padding(12)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .reportsPinVisibility()
+        .cardBackground()
     }
 
-    /// A system-driven timer text, which is cheaper than redrawing the row
-    /// every second.
+    /// A system-driven timer text, which is cheaper than redrawing every second.
     private var countdown: some View {
         let now = Date.now
+        let expiry = host.pairingExpiry
         return Text(timerInterval: min(now, expiry)...expiry, countsDown: true, showsHours: false)
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
-            .frame(minWidth: 32, alignment: .trailing)
-            .help("The QR code and PIN change when this reaches zero.")
-    }
-
-    static func format(_ pin: String) -> String {
-        guard pin.count == 6 else { return pin }
-        return "\(pin.prefix(3)) \(pin.suffix(3))"
+            .monospacedDigit()
+            .help("The pairing code changes when this reaches zero.")
     }
 }
 
-extension View {
-    /// Tells the host while this view is on screen, as the core only accepts
-    /// the PIN then.
-    func reportsPinVisibility() -> some View {
-        background(PinVisibility())
-    }
-}
-
-private struct PinVisibility: View {
-    @Environment(HostController.self) private var host
+/// A numbered step with its QR code on the left and instructions beside it.
+private struct PairingStep<Code: View, Detail: View>: View {
+    let number: Int
+    let title: String
+    @ViewBuilder let code: () -> Code
+    @ViewBuilder let detail: () -> Detail
 
     var body: some View {
-        WindowVisibility { host.pinShown($0) }
-            .frame(width: 0, height: 0)
-            .accessibilityHidden(true)
-    }
-}
-
-/// Reports whether its window is on screen. Menu bar panel content can stay
-/// alive while the panel is closed, so `onDisappear` alone isn't reliable.
-struct WindowVisibility: NSViewRepresentable {
-    let changed: @MainActor (Bool) -> Void
-
-    func makeNSView(context: Context) -> VisibilityView {
-        VisibilityView(changed: changed)
-    }
-
-    func updateNSView(_ view: VisibilityView, context: Context) {}
-
-    static func dismantleNSView(_ view: VisibilityView, coordinator: ()) {
-        view.stop()
-    }
-
-    final class VisibilityView: NSView {
-        private let changed: @MainActor (Bool) -> Void
-        private var visible = false
-        private var observers: [NSObjectProtocol] = []
-
-        init(changed: @escaping @MainActor (Bool) -> Void) {
-            self.changed = changed
-            super.init(frame: .zero)
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { fatalError() }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            removeObservers()
-            if let window {
-                let center = NotificationCenter.default
-                observers.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.update() }
-                })
-                observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.report(false) }
-                })
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                StepNumber(number)
+                Text(title)
+                    .font(.callout.weight(.semibold))
             }
-            update()
-        }
-
-        func stop() {
-            removeObservers()
-            report(false)
-        }
-
-        private func update() {
-            report(window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false)
-        }
-
-        private func report(_ shown: Bool) {
-            guard shown != visible else { return }
-            visible = shown
-            changed(shown)
-        }
-
-        private func removeObservers() {
-            observers.forEach(NotificationCenter.default.removeObserver)
-            observers = []
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            HStack(alignment: .top, spacing: 12) {
+                code()
+                detail()
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
         }
     }
 }
 
-struct AddressRow: View {
-    let address: String
-    @State private var copied = false
+struct StepNumber: View {
+    let number: Int
+
+    init(_ number: Int) {
+        self.number = number
+    }
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "link")
-                .imageScale(.small)
-                .foregroundStyle(.tertiary)
-                .accessibilityHidden(true)
-            Text(address)
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-            Spacer(minLength: 4)
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(address, forType: .string)
-                copied = true
-                Task {
-                    try? await Task.sleep(for: .seconds(1.5))
-                    copied = false
-                }
-            } label: {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .contentTransition(.symbolEffect(.replace))
-                    .foregroundStyle(copied ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
-            }
-            .buttonStyle(.borderless)
-            .help("Copy address")
-            .accessibilityLabel(copied ? "Copied" : "Copy address")
-        }
+        Text("\(number)")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(.white)
+            .frame(width: 18, height: 18)
+            .background(.tint, in: Circle())
     }
 }
 
-struct LinkAddressPicker: View {
-    @Environment(Preferences.self) private var preferences
-    let pairing: PairingInfo
+/// The certificate fingerprint, to compare with the one the phone shows
+/// while installing the certificate.
+struct FingerprintView: View {
+    let fingerprint: String
 
     var body: some View {
-        @Bindable var preferences = preferences
-        VStack(alignment: .leading, spacing: 6) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    title
-                    Spacer(minLength: 8)
-                    picker($preferences.linkAddress)
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    title
-                    picker($preferences.linkAddress)
-                }
-            }
-            Text(hint)
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Check that the phone shows this SHA-256 fingerprint:")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            Text(fingerprint)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 4)
-    }
-
-    private var title: some View {
-        Text("QR link uses")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-            .fixedSize()
-    }
-
-    private func picker(_ selection: Binding<Preferences.LinkAddress>) -> some View {
-        Picker("Address in the QR code", selection: selection) {
-            ForEach(options) { option in
-                Text(option.title).tag(option)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .controlSize(.small)
-        .fixedSize()
-        .help(options
-            .map { pairing.label(for: $0, preferences: preferences) }
-            .joined(separator: "\n"))
-    }
-
-    /// Custom is set up in Settings, so the menu only offers it once chosen.
-    private var options: [Preferences.LinkAddress] {
-        Preferences.LinkAddress.allCases.filter { $0 != .custom || preferences.linkAddress == .custom }
-    }
-
-    private var hint: String {
-        switch preferences.linkAddress {
-        case .hostName:
-            "Some Android phones can’t open .local names. If scanning doesn’t open CmdPalm, choose IP Address."
-        case .ipAddress:
-            "The IP address can change when this Mac rejoins the network. Mac Name keeps working."
-        case .custom:
-            "Change the custom address in Settings → Phone Setup."
-        }
-    }
-}
-
-extension PairingInfo {
-    @MainActor func label(for option: Preferences.LinkAddress, preferences: Preferences) -> String {
-        option.label(
-            hostName: SystemInfo.bonjourHostName,
-            addresses: addresses,
-            custom: preferences.customLinkAddress
-        )
     }
 }
 
@@ -292,7 +143,7 @@ private struct NoNetworkPlaceholder: View {
                 .foregroundStyle(.secondary)
             Text("Not connected to a network")
                 .font(.headline)
-            Text("Connect this Mac to Wi-Fi or Ethernet, and the QR code appears here.")
+            Text("Connect this Mac to Wi-Fi or Ethernet, then turn Phone control on again.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -316,25 +167,36 @@ struct ServerStatusPlaceholder: View {
                     .symbolRenderingMode(.hierarchical)
                     .font(.title)
                     .foregroundStyle(.orange)
-                Text("CmdPalm couldn’t start")
+                Text("Phone control couldn’t start")
                     .font(.headline)
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Try Again") { host.restart() }
+                Button("Try Again") { host.start() }
                     .controlSize(.small)
             case .stopped, .running:
-                Image(systemName: "pause.circle")
+                Image(systemName: "iphone.slash")
                     .symbolRenderingMode(.hierarchical)
                     .font(.title)
                     .foregroundStyle(.secondary)
-                Text("Not accepting connections").foregroundStyle(.secondary)
-                Button("Start") { host.start() }
+                Text("Phone control is off")
+                    .font(.headline)
+                Text(PhoneControlText.off)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Turn On Phone Control") { host.start() }
                     .controlSize(.small)
             }
         }
         .frame(maxWidth: .infinity)
     }
+}
+
+enum PhoneControlText {
+    static let off = "Turn it on to pair a phone or let paired phones connect. Nothing listens on the network while it’s off."
+    static let on = "Turns off by itself if this Mac’s network changes, and pauses while the screen is locked."
 }

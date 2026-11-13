@@ -8,7 +8,7 @@ struct DevicesPane: View {
         Form {
             Section("Connected Now") {
                 if host.connected.isEmpty {
-                    Text("No devices are connected right now.")
+                    Text("No phones are connected right now.")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(host.connected, id: \.session) { device in
@@ -19,7 +19,7 @@ struct DevicesPane: View {
 
             Section {
                 if host.trusted.isEmpty {
-                    Text("Devices you pair appear here. They reconnect without a code until you remove them.")
+                    Text("Phones you pair appear here. They reconnect without a code while Phone control is on, until you remove them.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
@@ -28,10 +28,10 @@ struct DevicesPane: View {
                     }
                 }
             } header: {
-                Text("Paired Devices")
+                Text("Paired Phones")
             } footer: {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Each device’s phone settings, such as custom keyboards and gestures, are kept on this Mac and deleted when you remove the device.")
+                    Text(DeviceText.expiryNote)
                         .fixedSize(horizontal: false, vertical: true)
                     if !host.trusted.isEmpty {
                         HStack {
@@ -45,11 +45,12 @@ struct DevicesPane: View {
             }
         }
         .settingsForm()
-        .confirmationDialog("Remove all paired devices?", isPresented: $confirmForgetAll) {
+        .confirmationDialog("Remove all paired phones?", isPresented: $confirmForgetAll) {
             Button("Remove All", role: .destructive) { host.forgetAllDevices() }
         } message: {
-            Text("They are disconnected and must pair again with a QR code, PIN or approval. Their phone settings kept on this Mac are deleted.")
+            Text("They are disconnected and must scan a new pairing code to connect again.")
         }
+        .onAppear { host.refreshTrusted() }
     }
 }
 

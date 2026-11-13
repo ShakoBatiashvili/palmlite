@@ -28,7 +28,7 @@ struct WelcomeView: View {
             footer
                 .padding(20)
         }
-        .frame(width: 560, height: 600)
+        .frame(width: 560, height: 640)
         .animation(.snappy(duration: 0.25), value: step)
         .onAppear { pairedAtStart = host.lastPaired }
     }
@@ -38,17 +38,17 @@ struct WelcomeView: View {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .frame(width: 96, height: 96)
-            Text("Welcome to CmdPalm")
+            Text("Welcome to PalmLite")
                 .font(.largeTitle.bold())
-            Text("Use your phone or iPad as a trackpad, keyboard and button deck for this Mac. Nothing to install on the phone, and nothing leaves your network.")
+            Text("Use your phone as a trackpad, keyboard and media remote for this Mac. Nothing to install on the phone, and nothing leaves your network.")
                 .font(.title3)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 12) {
                 Feature(symbol: "hand.point.up.left", title: "Trackpad", detail: "Click, drag, scroll and pinch with familiar gestures.")
-                Feature(symbol: "keyboard", title: "Keyboard", detail: "Type, dictate and press any shortcut, with modifiers that stick.")
-                Feature(symbol: "square.grid.3x2", title: "Deck", detail: "Buttons for apps, shortcuts, media and text snippets.")
+                Feature(symbol: "keyboard", title: "Keyboard", detail: "Type and press any shortcut, with modifiers that stick.")
+                Feature(symbol: "playpause", title: "Media keys", detail: "Play, pause, skip and change the volume from the couch.")
             }
             .padding(.top, 6)
         }
@@ -60,17 +60,17 @@ struct WelcomeView: View {
                 .font(.system(size: 56))
                 .foregroundStyle(permissions.canControl ? .green : .orange)
                 .contentTransition(.symbolEffect(.replace))
-            Text(permissions.canControl ? "CmdPalm can control this Mac" : "Allow CmdPalm to control this Mac")
+            Text(permissions.canControl ? "PalmLite can control this Mac" : "Allow PalmLite to control this Mac")
                 .font(.title.bold())
                 .multilineTextAlignment(.center)
-            Text("macOS asks before any app moves the pointer or types. CmdPalm only does this for devices you pair.")
+            Text("macOS asks before any app moves the pointer or types. PalmLite only does this for phones you pair, while Phone control is on.")
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             if !permissions.canControl {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("1. Click Open System Settings.")
-                    Text("2. Turn on CmdPalm under Accessibility. You may need to enter your password.")
+                    Text("2. Turn on PalmLite under Accessibility. You may need to enter your password.")
                     Text("3. Come back here. This page updates by itself.")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -92,19 +92,21 @@ struct WelcomeView: View {
                 Text("\(name) is connected")
                     .font(.title.bold())
                     .multilineTextAlignment(.center)
-                Text("Tip: add CmdPalm to the phone’s Home Screen (Share → Add to Home Screen on iPhone, or the browser menu on Android) to open it like an app. CmdPalm lives in the menu bar; click its icon to pair more devices.")
+                Text("Tip: add PalmLite to the phone’s Home Screen (Share → Add to Home Screen on iPhone, or the browser menu on Android) to open it like an app. PalmLite lives in the menu bar; click its icon to turn Phone control on or off.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("Connect your phone")
                     .font(.title.bold())
-                Text("Join the same Wi-Fi as this Mac, then scan the code with the phone’s camera.")
+                Text(host.isRunning
+                    ? "Join the same Wi-Fi as this Mac. Install the certificate once, then scan the pairing code with the phone’s camera."
+                    : "Join the same Wi-Fi as this Mac, then turn on Phone control.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                PairingCard(qrSize: 168)
-                    .frame(width: 300)
+                PairingCard(qrSize: 116)
+                    .frame(width: 420)
             }
         }
     }

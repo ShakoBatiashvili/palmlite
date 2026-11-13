@@ -81,7 +81,7 @@ enum KeyboardLayouts {
         let observer = InputSourceObserver(handler)
         // AppKit holds back distributed notifications while an app is inactive,
         // which a menu bar app nearly always is, so the phone would keep the old
-        // layout until CmdPalm was next activated.
+        // layout until PalmLite was next activated.
         DistributedNotificationCenter.default().addObserver(
             observer, selector: #selector(InputSourceObserver.changed(_:)),
             name: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil,

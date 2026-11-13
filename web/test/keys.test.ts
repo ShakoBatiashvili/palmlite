@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { Key, LabelMap, SPECIAL_KEYS, comboLabel, keyName, keyboardRows, modsLabel, plainMods } from '../src/lib/keys'
+import { Key, LabelMap, keyboardRows, modsLabel, plainMods } from '../src/lib/keys'
 import { Mod } from '../src/lib/protocol'
 import { migrate } from '../src/lib/settings'
 
@@ -33,16 +33,15 @@ describe('layout labels', () => {
     expect(azerty.forChar('‡')).toEqual({ code: Key.A, mods: Mod.Option })
   })
 
-  it('formats combos in Mac order', () => {
-    expect(comboLabel(Key.Four, Mod.Command | Mod.Shift, new LabelMap())).toBe('⇧⌘4')
-    expect(comboLabel(Key.Left, Mod.Control, new LabelMap())).toBe('⌃←')
+  it('lists modifiers in Mac order', () => {
+    expect(modsLabel(Mod.Command | Mod.Shift)).toBe('⇧⌘')
+    expect(modsLabel(Mod.Control | Mod.Option | Mod.Fn)).toBe('⌃⌥fn')
   })
 
   it('uses key symbols that phones draw as text, not emoji', () => {
-    const labels = new LabelMap()
     const symbols = [
       ...[false, true].flatMap((iso) => keyboardRows(iso).flat()).flatMap((spec) => ('symbol' in spec ? [spec.symbol] : [])),
-      ...[...SPECIAL_KEYS.map((k) => k.code), Key.CapsLock].map((code) => keyName(code, labels)),
+      modsLabel(Mod.Control | Mod.Option | Mod.Shift | Mod.Command),
     ]
     for (const symbol of symbols) expect(symbol, symbol).not.toMatch(/\p{Extended_Pictographic}/u)
   })
@@ -54,7 +53,7 @@ describe('settings', () => {
     expect(s.pointerSpeed).toBe(4)
     expect(s.naturalScroll).toBe(true)
     expect(s.threeFinger.up).toBeNull()
-    expect(s.threeFinger.down).toEqual({ kind: 'system', name: 'appExpose' })
+    expect(s.threeFinger.down).toBe('appExpose')
     expect('bogus' in s).toBe(false)
   })
 })

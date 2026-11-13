@@ -3,6 +3,9 @@ import Network
 import Observation
 
 /// Owns the core host and mirrors its state for the UI.
+///
+/// Phone control is off until the person turns it on. It turns itself off
+/// when the Mac's network changes, and pauses while the screen is locked.
 @MainActor
 @Observable
 final class HostController {
@@ -13,15 +16,22 @@ final class HostController {
         case failed(String)
     }
 
+    /// What the server is doing right now.
     private(set) var status: Status = .stopped
+    /// Whether phone control is on, as last asked for. It changes at once,
+    /// while `status` follows when the server has started or stopped.
+    private(set) var isOn = false
     private(set) var pairing: PairingInfo?
     private(set) var pairingExpiry = Date.distantPast
     private(set) var connected: [ConnectedDevice] = []
     private(set) var trusted: [TrustedDevice] = []
-    private(set) var approvals: [ApprovalRequest] = []
     private(set) var paused = false
+    private(set) var autoPause = AutoPause()
     private(set) var preferredPortTaken = false
-    private(set) var layoutName = ""
+    /// SHA-256 fingerprint of the certificate phones install. Empty until
+    /// phone control has been on since launch: the core loads (or first
+    /// creates) the certificate when the server starts.
+    private(set) var certificateFingerprint = ""
     /// The latest message for the person at the Mac, such as a missing permission.
     var notice: String?
     /// Name of the most recently paired device, for the welcome guide.
@@ -35,16 +45,18 @@ final class HostController {
     @ObservationIgnored private var bridge: HostBridge!
     @ObservationIgnored private var configuredPort: Int
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
-    @ObservationIgnored private var appsChanged: DispatchWorkItem?
     @ObservationIgnored private var pairingTimer: Timer?
-    @ObservationIgnored private var pinViews = 0
     /// Starts, stops and restarts run one after another, so two quick
-    /// restarts can't interleave and leave the server on an old setting.
+    /// changes can't interleave and leave the server in the wrong state.
     @ObservationIgnored private var lifecycle: Task<Void, Never>?
+    /// Bumped by every start, stop and restart, so a failure from an older
+    /// request can't undo a newer one.
+    @ObservationIgnored private var generation = 0
     /// The stop half of a restart reports Stopped; the server isn't off.
     @ObservationIgnored private var pendingRestarts = 0
     @ObservationIgnored private let network = NWPathMonitor()
-    @ObservationIgnored var onApprovalsChanged: (() -> Void)?
+    @ObservationIgnored private var networkGuard = NetworkGuard()
+    @ObservationIgnored private var networkRecheck: Task<Void, Never>?
 
     init(preferences: Preferences, permissions: Permissions) {
         self.preferences = preferences
@@ -59,26 +71,16 @@ final class HostController {
                 reference.host?.clearVolumeState()
             }
         }
-        let speech = SpeechService { session, update in
-            reference.host?.voiceUpdate(session: session, update: update)
-        }
-        bridge = HostBridge(apps: AppCatalog(), volume: volume, pasteboard: Pasteboard(), speech: speech) { [weak self] event in
+        bridge = HostBridge(volume: volume) { [weak self] event in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.handle(event) }
             }
         }
-        bridge.setAllowsShell(preferences.allowShell)
         try? FileManager.default.createDirectory(at: SystemInfo.dataDirectory, withIntermediateDirectories: true)
         host = CoreHost(config: makeConfig(), delegate: bridge)
         reference.host = host
 
-        bridge.apps.setCustomFolders(preferences.appFolders)
         preferences.onChange = { [weak self] in self?.preferencesChanged() }
-        preferences.onAppFoldersChange = { [weak self] in
-            guard let self else { return }
-            bridge.apps.setCustomFolders(self.preferences.appFolders)
-            appsDidChange(rescan: true)
-        }
         permissions.onChange = { [weak self] in self?.permissionsChanged() }
         observeSystem()
         volume.start()
@@ -90,84 +92,91 @@ final class HostController {
         return false
     }
 
-    private var hasFailed: Bool {
-        if case .failed = status { return true }
-        return false
-    }
-
     var port: UInt16? {
         if case let .running(port) = status { return port }
         return nil
     }
 
-    // MARK: Lifecycle
+    // MARK: Phone control
+
+    func setOn(_ on: Bool) {
+        if on { start() } else { stop() }
+    }
 
     func start() {
-        guard !host.isRunning() else { return }
-        launch { host in _ = try host.start() }
+        guard !isOn else { return }
+        isOn = true
+        if notice == NetworkGuard.notice || notice == Self.sleptNotice { notice = nil }
+        status = .starting
+        enqueue { host in _ = try host.start() }
     }
 
     func stop() {
+        guard isOn else { return }
+        isOn = false
         enqueue { host in host.stop() }
     }
 
-    func restart() {
-        configuredPort = preferences.port
-        // Applied now, not by the queued task: the port only takes effect at
-        // start, and a config captured for later would undo settings changed
-        // while the server restarts, such as turning shell commands off.
-        host.updateConfig(config: makeConfig())
+    /// Applies a new port while phone control is on.
+    private func restart() {
         pendingRestarts += 1
-        launch(restart: true) { host in
+        status = .starting
+        enqueue(restart: true) { host in
             host.stop()
             _ = try host.start()
         }
     }
 
-    private func launch(restart: Bool = false, _ work: @escaping @Sendable (CoreHost) throws -> Void) {
-        status = .starting
-        enqueue(restart: restart, work)
-    }
-
     private func enqueue(restart: Bool = false, _ work: @escaping @Sendable (CoreHost) throws -> Void) {
+        generation += 1
+        let request = generation
         let host = host!
         let previous = lifecycle
         lifecycle = Task.detached {
             await previous?.value
+            var failure: String?
             do {
                 try work(host)
             } catch {
-                let message = (error as? HostError).map { if case let .Failed(message) = $0 { message } else { "\($0)" } }
-                    ?? error.localizedDescription
-                await MainActor.run { [weak self] in
-                    // The Stopped event from a restart can land before this.
-                    if let self, !self.isRunning { self.status = .failed(message) }
-                }
+                failure = Self.describe(error)
             }
-            // Events are delivered on the main queue, so the restart's own
-            // Stopped event has been handled by the time this runs.
-            if restart { await MainActor.run { [weak self] in self?.pendingRestarts -= 1 } }
+            // Events are delivered on the main queue, so the server's own
+            // Started or Stopped event has been handled by the time this runs.
+            await MainActor.run { [weak self] in
+                self?.finished(request: request, restart: restart, failure: failure)
+            }
         }
     }
 
-    /// Views showing the PIN report here; the core only accepts the PIN while
-    /// one is on screen, and for a few minutes after.
-    func pinShown(_ shown: Bool) {
-        pinViews = max(0, pinViews + (shown ? 1 : -1))
-        host.setPinShown(shown: pinViews > 0)
+    private func finished(request: Int, restart: Bool, failure: String?) {
+        if restart { pendingRestarts -= 1 }
+        guard let failure, request == generation else { return }
+        isOn = false
+        status = .failed(failure)
+    }
+
+    private nonisolated static func describe(_ error: Error) -> String {
+        if let error = error as? HostError, case let .Failed(message) = error { return message }
+        return error.localizedDescription
     }
 
     /// Stops serving and releases anything the phone was holding down, before
     /// the app quits.
     func shutdown() {
         network.cancel()
+        networkRecheck?.cancel()
         host.stop()
-        bridge.pasteboard.endPendingPastes()
     }
 
     // MARK: Actions
 
+    /// Pause or resume by hand. This choice outlasts screen locks.
     func setPaused(_ paused: Bool) {
+        autoPause.changedByHand()
+        applyPaused(paused)
+    }
+
+    private func applyPaused(_ paused: Bool) {
         host.setPaused(paused: paused)
         self.paused = host.isPaused()
     }
@@ -175,18 +184,19 @@ final class HostController {
     func refreshPairing() {
         let info = host.pairingInfo()
         pairing = info
+        if !info.caFingerprint.isEmpty { certificateFingerprint = info.caFingerprint }
         pairingExpiry = Date().addingTimeInterval(TimeInterval(info.expiresInSecs))
-        schedulePairingRefresh(after: TimeInterval(info.expiresInSecs))
+        if isRunning {
+            schedulePairingRefresh(after: TimeInterval(info.expiresInSecs))
+        } else {
+            pairingTimer?.invalidate()
+            pairingTimer = nil
+        }
     }
 
     func renewPairing() {
         host.renewPairing()
         refreshPairing()
-    }
-
-    func respond(to request: ApprovalRequest, allow: Bool) {
-        host.respondApproval(id: request.id, allow: allow)
-        removeApproval(request.id)
     }
 
     func disconnect(_ device: ConnectedDevice) {
@@ -207,14 +217,13 @@ final class HostController {
         host.renameDevice(id: device.id, name: name)
     }
 
-    func deckJSON() -> String { host.deckJson() }
-
-    func importDeck(_ json: String) throws {
-        try host.setDeckJson(json: json)
+    /// Re-reads the paired devices; the core forgets those unused for 30 days.
+    func refreshTrusted() {
+        trusted = host.trustedDevices()
     }
 
-    func resetDeck() { host.resetDeck() }
-
+    /// The certificate authority phones install, DER-encoded. Empty until
+    /// phone control has been on since launch.
     func certificate() -> Data { host.caCertificate() }
 
     // MARK: Events
@@ -225,18 +234,20 @@ final class HostController {
             status = .running(port: port)
             preferredPortTaken = taken
             paused = host.isPaused()
-            host.setPinShown(shown: pinViews > 0)
             refreshPairing()
+            networkGuard.arm(addresses: networkFingerprint())
+            // Turned on while the screen was locked, or a lock notice was missed.
+            if ScreenLock.isLocked { screenLockChanged(locked: true) }
             sendSystemState()
         case .stopped:
             status = pendingRestarts > 0 ? .starting : .stopped
             connected = []
-            if !approvals.isEmpty {
-                approvals = []
-                onApprovalsChanged?()
-            }
-        case let .failed(message):
-            status = .failed(message)
+            networkGuard.disarm()
+            pairingTimer?.invalidate()
+            pairingTimer = nil
+        case .failed:
+            // start() also throws this error, which `finished` reports.
+            break
         case .sessionsChanged:
             connected = host.connectedDevices()
             // People change key repeat in System Settings while connected.
@@ -246,12 +257,9 @@ final class HostController {
             connected = host.connectedDevices()
         case .pairingChanged:
             refreshPairing()
-        case let .approvalRequested(request):
-            approvals.removeAll { $0.id == request.id }
-            approvals.append(request)
-            onApprovalsChanged?()
-        case let .approvalEnded(id):
-            removeApproval(id)
+            // The core also reports address changes (it checks every few
+            // seconds), a backstop should a network path update be missed.
+            checkNetwork()
         case let .paired(name):
             lastPaired = name
             trusted = host.trustedDevices()
@@ -261,26 +269,21 @@ final class HostController {
         }
     }
 
-    private func removeApproval(_ id: UInt64) {
-        let before = approvals.count
-        approvals.removeAll { $0.id == id }
-        if approvals.count != before { onApprovalsChanged?() }
-    }
-
     private func preferencesChanged() {
-        bridge.setAllowsShell(preferences.allowShell)
-        if preferences.port != configuredPort, isRunning || status == .starting || hasFailed {
+        let portChanged = preferences.port != configuredPort
+        configuredPort = preferences.port
+        // Applied now, not by a queued task, so the port is in place before
+        // the restart below starts the server again.
+        host.updateConfig(config: makeConfig())
+        if portChanged, isOn {
             restart()
         } else {
-            configuredPort = preferences.port
-            host.updateConfig(config: makeConfig())
             refreshPairing()
         }
     }
 
     private func permissionsChanged() {
         host.permissionChanged()
-        host.updateConfig(config: makeConfig())
         if permissions.canControl, notice?.contains("Accessibility") == true { notice = nil }
     }
 
@@ -292,12 +295,7 @@ final class HostController {
             hostName: SystemInfo.bonjourHostName,
             computerName: SystemInfo.computerName,
             appVersion: SystemInfo.appVersion,
-            linkHost: preferences.linkHost,
-            allowLocalProxy: preferences.allowLocalProxy,
-            allowPin: preferences.allowPin,
-            allowApproval: preferences.allowApproval,
-            allowShell: preferences.allowShell,
-            voiceAvailable: preferences.voiceEnabled && SpeechService.mayBeAvailable
+            linkHost: preferences.linkHost
         )
     }
 
@@ -313,7 +311,6 @@ final class HostController {
 
     private func sendLayout() {
         guard let layout = KeyboardLayouts.current() else { return }
-        layoutName = layout.name
         host.setLayout(layout: layout)
     }
 
@@ -334,23 +331,12 @@ final class HostController {
 
     private func observeSystem() {
         observers.append(KeyboardLayouts.observe { [weak self] in self?.sendLayout() })
-
-        let workspace = NSWorkspace.shared.notificationCenter
-        let appNotifications: [Notification.Name] = [
-            NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
-            NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification,
-            NSWorkspace.didUnhideApplicationNotification,
-        ]
-        // Connecting or ejecting a drive adds or removes the apps on it.
-        let rescanNotifications: Set<Notification.Name> = [
-            NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification,
-        ]
-        for name in appNotifications + [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
-            observers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                let rescan = rescanNotifications.contains(note.name)
-                MainActor.assumeIsolated { self?.appsDidChange(rescan: rescan) }
-            })
-        }
+        observers += ScreenLock.observe { [weak self] locked in self?.screenLockChanged(locked: locked) }
+        // A laptop closed at home and opened elsewhere always sleeps in between,
+        // whatever its addresses look like afterwards.
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.didWake() }
+        })
 
         // Host and computer names can change in System Settings → Sharing.
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -361,10 +347,10 @@ final class HostController {
         // Studio-2.local when another Mac already uses Studio.local.
         network.pathUpdateHandler = { [weak self] _ in
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.refreshNames() }
+                MainActor.assumeIsolated { self?.networkChanged() }
             }
         }
-        network.start(queue: DispatchQueue(label: "app.cmdpalm.network"))
+        network.start(queue: DispatchQueue(label: "local.palmlite.network"))
     }
 
     private func refreshNames() {
@@ -372,11 +358,40 @@ final class HostController {
         if isRunning { refreshPairing() }
     }
 
-    private func appsDidChange(rescan: Bool) {
-        if rescan { bridge.apps.invalidate() }
-        appsChanged?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.host.appsChanged() }
-        appsChanged = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    private func networkChanged() {
+        refreshNames()
+        checkNetwork()
+        // Addresses can settle a moment after the path changes, so look again.
+        networkRecheck?.cancel()
+        networkRecheck = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            self?.checkNetwork()
+        }
+    }
+
+    /// Turns phone control off if the Mac's addresses differ from when it
+    /// started, so it never keeps listening on a network it wasn't turned on for.
+    private func checkNetwork() {
+        guard isOn, isRunning, networkGuard.isArmed else { return }
+        let addresses = networkFingerprint()
+        guard networkGuard.shouldStop(currentAddresses: addresses) else { return }
+        networkGuard.disarm()
+        stop()
+        notice = NetworkGuard.notice
+    }
+
+    static let sleptNotice = "Phone control turned off because this Mac slept."
+
+    private func didWake() {
+        guard isOn else { return }
+        stop()
+        notice = Self.sleptNotice
+    }
+
+    private func screenLockChanged(locked: Bool) {
+        let isPaused = host.isPaused()
+        let change = locked ? autoPause.screenLocked(isPaused: isPaused) : autoPause.screenUnlocked(isPaused: isPaused)
+        if change { applyPaused(locked) }
     }
 }

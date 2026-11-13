@@ -1,9 +1,9 @@
 import type { DeviceInfo } from './protocol'
 import { settings } from './settings'
 
-const ID_KEY = 'cmdpalm.deviceId'
-const TOKEN_KEY = 'cmdpalm.token'
-const HOST_KEY = 'cmdpalm.hostName'
+const ID_KEY = 'palmlite.deviceId'
+const TOKEN_KEY = 'palmlite.token'
+const HOST_KEY = 'palmlite.hostName'
 
 function randomId(): string {
   if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()

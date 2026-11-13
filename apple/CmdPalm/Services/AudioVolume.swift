@@ -10,7 +10,7 @@ final class AudioVolume: Sendable {
         var muted: Bool
     }
 
-    private let queue = DispatchQueue(label: "app.cmdpalm.volume")
+    private let queue = DispatchQueue(label: "local.palmlite.volume")
     private let device = Mutex<AudioObjectID>(AudioObjectID(kAudioObjectUnknown))
     private let listened = Mutex<Set<AudioObjectID>>([])
     /// Receives nil when the output device has no software volume (HDMI, some USB DACs).

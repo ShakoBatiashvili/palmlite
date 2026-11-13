@@ -9,9 +9,7 @@ let requesting = false
 /** Browsers only offer the wake lock on secure (HTTPS) pages. */
 export const wakeLockSupported = typeof navigator !== 'undefined' && 'wakeLock' in navigator
 
-// Also while waiting for approval, so the screen doesn't lock before the Mac answers.
-const wanted = () =>
-  settings.keepAwake && (state.status === 'connected' || state.status === 'pending') && document.visibilityState === 'visible'
+const wanted = () => settings.keepAwake && state.status === 'connected' && document.visibilityState === 'visible'
 
 async function acquire() {
   if (sentinel || requesting || !wakeLockSupported) return

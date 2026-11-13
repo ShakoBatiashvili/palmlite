@@ -2,10 +2,7 @@ import AppKit
 import SwiftUI
 
 struct AboutPane: View {
-    static let website = URL(string: "https://cmdpalm.app")!
-    static let repository = URL(string: "https://github.com/rahatsagor/CmdPalm")!
-
-    @Environment(\.openURL) private var openURL
+    static let notice = "PalmLite is a modified version of CmdPalm by Rahat Sagor, licensed under the GNU AGPL v3."
 
     var body: some View {
         ScrollView {
@@ -14,7 +11,7 @@ struct AboutPane: View {
                     .resizable()
                     .frame(width: 112, height: 112)
                     .accessibilityHidden(true)
-                Text("CmdPalm")
+                Text("PalmLite")
                     .font(.largeTitle.weight(.bold))
                     .padding(.top, 8)
                 Text(versionText)
@@ -25,27 +22,26 @@ struct AboutPane: View {
                     .contextMenu {
                         Button("Copy Version") {
                             NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString("CmdPalm \(versionText)", forType: .string)
+                            NSPasteboard.general.setString("PalmLite \(versionText)", forType: .string)
                         }
                     }
-                Text("Your phone as a trackpad, keyboard and button deck for your Mac.")
+                Text("Your phone as a trackpad, keyboard and media remote for your Mac.")
                     .font(.title3)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 16)
 
-                links
-                    .padding(.top, 24)
-
                 privacy
                     .frame(maxWidth: 440)
                     .padding(.top, 32)
 
-                Text("© 2026 CmdPalm. Free and open source under the GNU AGPL v3.")
+                Text(Self.notice)
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 440)
                     .padding(.top, 24)
             }
             .padding(.horizontal, 32)
@@ -59,46 +55,13 @@ struct AboutPane: View {
         "Version \(SystemInfo.appVersion) (\(SystemInfo.buildNumber)) · Core \(coreVersion())"
     }
 
-    private var links: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                linkButton("Website", symbol: "globe", url: Self.website)
-                linkButton("Release Notes", symbol: "sparkles", url: Self.repository.appending(path: "releases"))
-                linkButton("Source Code", symbol: "chevron.left.forwardslash.chevron.right", url: Self.repository)
-                linkButton("Report a Problem", symbol: "exclamationmark.bubble", url: Self.repository.appending(path: "issues/new/choose"))
-            }
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    linkButton("Website", symbol: "globe", url: Self.website)
-                    linkButton("Release Notes", symbol: "sparkles", url: Self.repository.appending(path: "releases"))
-                }
-                HStack(spacing: 8) {
-                    linkButton("Source Code", symbol: "chevron.left.forwardslash.chevron.right", url: Self.repository)
-                    linkButton("Report a Problem", symbol: "exclamationmark.bubble", url: Self.repository.appending(path: "issues/new/choose"))
-                }
-            }
-        }
-        .controlSize(.large)
-    }
-
-    private func linkButton(_ title: String, symbol: String, url: URL) -> some View {
-        Button {
-            openURL(url)
-        } label: {
-            Label(title, systemImage: symbol)
-                .fixedSize()
-        }
-        .glassButtonStyle()
-        .help(url.absoluteString)
-    }
-
     private var privacy: some View {
         HStack(alignment: .top, spacing: 12) {
             SymbolBadge(symbol: "lock.fill", color: .blue, size: 28)
             VStack(alignment: .leading, spacing: 4) {
                 Text("Private by design")
                     .font(.headline)
-                Text("CmdPalm works entirely on your local network. There are no accounts, analytics or cloud services. Only update checks go online, to GitHub.")
+                Text("PalmLite works entirely on your local network, and only while Phone control is on. There are no accounts, analytics, cloud services or update checks.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

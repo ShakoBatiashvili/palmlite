@@ -5,9 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
     <meta name="theme-color" content="#0a0b0d" />
     <meta name="color-scheme" content="dark light" />
-    <title>CmdPalm</title>
+    <title>PalmLite</title>
     <!-- Opened by the service worker when the Mac can't be reached and the
-         app itself isn't cached yet. Self-contained: nothing else may load. -->
+         app itself isn't cached yet. Self-contained apart from offline.js,
+         which the service worker caches with it (no inline scripts: CSP). -->
     <style>
       :root {
         --bg: #0a0b0d;
@@ -249,7 +250,7 @@
         </div>
       </div>
       <h1 id="title">Can’t reach your Mac</h1>
-      <p id="detail">It may be asleep, turned off or on another network. CmdPalm opens by itself as soon as it’s back.</p>
+      <p id="detail">It may be asleep, turned off or on another network. PalmLite opens by itself as soon as it’s back.</p>
       <ul>
         <li>
           <span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10" /><path d="M18.4 6.6a9 9 0 1 1-12.77.04" /></svg></span>
@@ -257,7 +258,7 @@
         </li>
         <li>
           <span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2" /><path d="M6 8h.01" /><path d="M10 8h.01" /><path d="M14 8h.01" /></svg></span>
-          CmdPalm is running in its menu bar
+          PalmLite is running in its menu bar
         </li>
         <li>
           <span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h.01" /><path d="M2 8.82a15 15 0 0 1 20 0" /><path d="M5 12.859a10 10 0 0 1 14 0" /><path d="M8.5 16.429a5 5 0 0 1 7 0" /></svg></span>
@@ -272,55 +273,6 @@
       </button>
     </main>
     <footer>Trying to reconnect</footer>
-    <script>
-      ;(() => {
-        const read = (key) => {
-          try {
-            return localStorage.getItem(key)
-          } catch {
-            return null
-          }
-        }
-        let theme = 'system'
-        try {
-          theme = JSON.parse(read('cmdpalm.settings') || '{}').theme || 'system'
-        } catch {}
-        const light = theme === 'light' || (theme === 'system' && matchMedia('(prefers-color-scheme: light)').matches)
-        if (light) {
-          document.documentElement.classList.add('light')
-          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#eef0f3')
-        }
-
-        const name = read('cmdpalm.hostName')
-        if (name) {
-          document.getElementById('title').textContent = `Can’t reach ${name}`
-          document.getElementById('awake').textContent = `${name} is on and awake`
-        }
-
-        const retry = document.getElementById('retry')
-        let checking = false
-        async function check(manual) {
-          if (checking) return
-          checking = true
-          if (manual) retry.classList.add('busy')
-          const abort = new AbortController()
-          const timer = setTimeout(() => abort.abort(), 3000)
-          try {
-            const response = await fetch('/api/info', { cache: 'no-store', signal: abort.signal })
-            if (response.ok) return location.reload()
-          } catch {
-            // Still unreachable.
-          } finally {
-            clearTimeout(timer)
-            checking = false
-            setTimeout(() => retry.classList.remove('busy'), 600)
-          }
-        }
-        retry.addEventListener('click', () => check(true))
-        setInterval(() => document.visibilityState === 'visible' && check(false), 4000)
-        addEventListener('online', () => check(false))
-        document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && check(false))
-      })()
-    </script>
+    <script src="/offline.js"></script>
   </body>
 </html>

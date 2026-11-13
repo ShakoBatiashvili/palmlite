@@ -1,82 +1,6 @@
 import AppKit
 import Testing
-@testable import CmdPalm
-
-@Suite struct AppCatalogTests {
-    let catalog = AppCatalog()
-
-    @Test func listsSystemAppsSortedByName() {
-        let apps = catalog.list()
-        #expect(apps.contains { $0.id == "com.apple.finder" })
-        #expect(apps.contains { $0.id == "com.apple.Safari" })
-        #expect(!apps.contains { $0.id == Bundle.main.bundleIdentifier })
-        let names = apps.map(\.name)
-        #expect(names == names.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
-        #expect(apps.allSatisfy { !$0.name.hasSuffix(".app") })
-    }
-
-    @Test func finderIsAlwaysRunning() {
-        let finder = catalog.list().first { $0.id == "com.apple.finder" }
-        #expect(finder?.running == true)
-    }
-
-    @Test(arguments: [16, 64, 128, 700])
-    func rendersSquarePNGIcons(size: Int) throws {
-        let data = try #require(catalog.icon(id: "com.apple.Safari", size: UInt32(size)))
-        let image = try #require(NSBitmapImageRep(data: data))
-        let expected = min(max(size, 16), 512)
-        #expect(image.pixelsWide == expected)
-        #expect(image.pixelsHigh == expected)
-    }
-
-    @Test func scansCustomFoldersAndSkipsMissingOnes() throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "cmdpalm-apps-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: root) }
-        // Two levels down, like "Drive/Apps/Games/Tool.app".
-        let app = root.appending(path: "Games/Tools/Tool.app/Contents")
-        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
-        let info: [String: Any] = ["CFBundleIdentifier": "app.cmdpalm.tests.tool", "CFBundleName": "Tool", "CFBundlePackageType": "APPL"]
-        try (info as NSDictionary).write(to: app.appending(path: "Info.plist"))
-
-        #expect(AppCatalog.apps(in: root) == ["Tool"])
-        #expect(AppCatalog.apps(in: root.appending(path: "missing")) == nil)
-
-        let custom = AppCatalog()
-        custom.setCustomFolders([root.path, "/Volumes/cmdpalm-not-connected"])
-        #expect(custom.list().contains { $0.id == "app.cmdpalm.tests.tool" && $0.name == "Tool" })
-        custom.setCustomFolders([])
-        #expect(!custom.list().contains { $0.id == "app.cmdpalm.tests.tool" })
-    }
-
-    @Test func unknownAppsHaveNoIconOrAction() {
-        #expect(catalog.icon(id: "invalid.cmdpalm.nothing", size: 64) == nil)
-        #expect(catalog.perform(id: "invalid.cmdpalm.nothing", op: .open) == false)
-    }
-}
-
-@Suite struct AppActionCompletionTests {
-    @Test func waitsForCompletionBeforeReturningSuccess() {
-        let completion = AppActionCompletion()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { completion.finish(true) }
-        #expect(completion.isPending)
-        #expect(completion.wait(timeout: 1))
-        #expect(!completion.isPending)
-    }
-
-    @Test func timedOutActionsCannotCompleteLater() {
-        let completion = AppActionCompletion()
-        #expect(!completion.wait(timeout: 0.01))
-        completion.finish(true)
-        #expect(!completion.isPending)
-        #expect(!completion.wait(timeout: 0.01))
-    }
-
-    @Test func reportsAppKitFailures() {
-        let completion = AppActionCompletion()
-        completion.finish(false)
-        #expect(!completion.wait(timeout: 1))
-    }
-}
+@testable import PalmLite
 
 @Suite @MainActor struct KeyboardLayoutTests {
     @Test func readsTheActiveLayout() throws {
@@ -91,6 +15,13 @@ import Testing
 }
 
 @Suite @MainActor struct PreferencesTests {
+    private func withDefaults(_ body: (UserDefaults) throws -> Void) throws {
+        let suite = "local.palmlite.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try body(defaults)
+    }
+
     @Test func rejectsPrivilegedAndInvalidPorts() {
         #expect(Preferences.validPort(80) == nil)
         #expect(Preferences.validPort(0) == nil)
@@ -100,43 +31,41 @@ import Testing
     }
 
     @Test func storesChangesAndNotifies() throws {
-        let suite = "app.cmdpalm.tests.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        try withDefaults { defaults in
+            let preferences = Preferences(defaults: defaults)
+            #expect(preferences.port == Preferences.defaultPort)
+            var changes = 0
+            preferences.onChange = { changes += 1 }
+            preferences.port = 9000
+            preferences.linkAddress = .ipAddress
+            preferences.onboarded = true
+            preferences.logLevel = .debug
+            #expect(changes == 2, "only settings the host uses notify")
 
-        let preferences = Preferences(defaults: defaults)
-        #expect(preferences.port == Preferences.defaultPort)
-        #expect(preferences.allowShell == false)
-        var changes = 0
-        preferences.onChange = { changes += 1 }
-        preferences.port = 9000
-        preferences.allowShell = true
-        preferences.onboarded = true
-        #expect(changes == 2)
-
-        let reloaded = Preferences(defaults: defaults)
-        #expect(reloaded.port == 9000)
-        #expect(reloaded.allowShell)
-        #expect(reloaded.onboarded)
+            let reloaded = Preferences(defaults: defaults)
+            #expect(reloaded.port == 9000)
+            #expect(reloaded.linkAddress == .ipAddress)
+            #expect(reloaded.linkHost == .ipAddress)
+            #expect(reloaded.onboarded)
+            #expect(reloaded.logLevel == .debug)
+        }
     }
 
-    @Test func keepsAppFoldersUniqueAndAbsolute() throws {
-        let suite = "app.cmdpalm.tests.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+    @Test func ignoresStoredValuesItNoLongerUnderstands() throws {
+        try withDefaults { defaults in
+            defaults.set("custom", forKey: "linkAddress")
+            defaults.set(80, forKey: "port")
+            let preferences = Preferences(defaults: defaults)
+            #expect(preferences.linkAddress == .hostName)
+            #expect(preferences.port == Preferences.defaultPort)
+        }
+    }
 
-        #expect(Preferences.uniqueFolders(["/Volumes/A/", "relative", "/Volumes/A", "/Volumes/B/../C"]) == ["/Volumes/A", "/Volumes/C"])
-
-        let preferences = Preferences(defaults: defaults)
-        var changes = 0
-        preferences.onAppFoldersChange = { changes += 1 }
-        preferences.addAppFolder(URL(fileURLWithPath: "/Volumes/Apps"))
-        preferences.addAppFolder(URL(fileURLWithPath: "/Volumes/Apps/"))
-        #expect(preferences.appFolders == ["/Volumes/Apps"])
-        #expect(Preferences(defaults: defaults).appFolders == ["/Volumes/Apps"])
-        preferences.removeAppFolder("/Volumes/Apps")
-        #expect(preferences.appFolders.isEmpty)
-        #expect(changes == 3)
+    @Test func defaultsToTheBonjourName() throws {
+        try withDefaults { defaults in
+            #expect(Preferences(defaults: defaults).linkAddress == .hostName)
+            #expect(Preferences(defaults: defaults).linkHost == .hostName)
+        }
     }
 }
 
@@ -147,37 +76,144 @@ import Testing
         #expect(Preferences.LinkAddress.hostName.host(hostName: "  ", addresses: addresses) == nil)
         #expect(Preferences.LinkAddress.ipAddress.host(hostName: "Studio.local", addresses: addresses) == "192.168.1.5")
         #expect(Preferences.LinkAddress.ipAddress.host(hostName: "Studio.local", addresses: []) == nil)
-        #expect(Preferences.LinkAddress.custom.host(hostName: "Studio.local", addresses: addresses, custom: " https://mac.example.com ") == "https://mac.example.com")
-        #expect(Preferences.LinkAddress.custom.host(hostName: "Studio.local", addresses: addresses, custom: "  ") == nil)
-    }
-
-    @Test func customAddressReachesTheCore() throws {
-        let suite = "app.cmdpalm.tests.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let preferences = Preferences(defaults: defaults)
-        preferences.linkAddress = .custom
-        preferences.customLinkAddress = "https://mac.example.com"
-        #expect(preferences.linkHost == .custom(address: "https://mac.example.com"))
-        #expect(!preferences.allowLocalProxy, "proxies are trusted only when turned on")
-        preferences.allowLocalProxy = true
-        let reloaded = Preferences(defaults: defaults)
-        #expect(reloaded.linkAddress == .custom)
-        #expect(reloaded.customLinkAddress == "https://mac.example.com")
-        #expect(reloaded.allowLocalProxy)
     }
 
     @Test func labelsIncludeTheHostWhenKnown() {
-        #expect(Preferences.LinkAddress.hostName.label(hostName: "Studio.local", addresses: []) == "Mac Name (Studio.local)")
+        #expect(Preferences.LinkAddress.hostName.label(hostName: "Studio.local", addresses: []) == "Bonjour Name (Studio.local)")
         #expect(Preferences.LinkAddress.ipAddress.label(hostName: "Studio.local", addresses: ["192.168.1.5"]) == "IP Address (192.168.1.5)")
         #expect(Preferences.LinkAddress.ipAddress.label(hostName: "Studio.local", addresses: []) == "IP Address")
     }
+}
 
-    @Test func defaultsToTheMacName() throws {
-        let suite = "app.cmdpalm.tests.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        #expect(Preferences(defaults: defaults).linkAddress == .hostName)
+@Suite struct NetworkGuardTests {
+    @Test func doesNothingUntilTheServerStarts() {
+        let guardian = NetworkGuard()
+        #expect(!guardian.isArmed)
+        #expect(!guardian.shouldStop(currentAddresses: []))
+        #expect(!guardian.shouldStop(currentAddresses: ["192.168.1.5"]))
+    }
+
+    @Test func keepsRunningOnTheSameNetwork() {
+        var guardian = NetworkGuard()
+        guardian.arm(addresses: ["192.168.1.5", "10.0.0.2"])
+        #expect(guardian.isArmed)
+        #expect(!guardian.shouldStop(currentAddresses: ["192.168.1.5", "10.0.0.2"]))
+        #expect(!guardian.shouldStop(currentAddresses: ["10.0.0.2", "192.168.1.5"]), "order doesn't matter")
+        #expect(!guardian.shouldStop(currentAddresses: ["10.0.0.2", "192.168.1.5", "10.0.0.2"]), "duplicates don't matter")
+    }
+
+    @Test func stopsWhenTheAddressesChange() {
+        var guardian = NetworkGuard()
+        guardian.arm(addresses: ["192.168.1.5"])
+        #expect(guardian.shouldStop(currentAddresses: ["192.168.2.7"]), "another network")
+        #expect(guardian.shouldStop(currentAddresses: []), "network lost")
+        #expect(guardian.shouldStop(currentAddresses: ["192.168.1.5", "10.0.0.2"]), "another network joined")
+    }
+
+    @Test func stopsWhenAMacWithoutANetworkJoinsOne() {
+        var guardian = NetworkGuard()
+        guardian.arm(addresses: [])
+        #expect(!guardian.shouldStop(currentAddresses: []))
+        #expect(guardian.shouldStop(currentAddresses: ["192.168.1.5"]))
+    }
+
+    @Test func forgetsTheNetworkWhenTheServerStops() {
+        var guardian = NetworkGuard()
+        guardian.arm(addresses: ["192.168.1.5"])
+        guardian.disarm()
+        #expect(!guardian.isArmed)
+        #expect(!guardian.shouldStop(currentAddresses: []))
+        // Starting again on the new network takes that as the baseline.
+        guardian.arm(addresses: ["10.0.0.2"])
+        #expect(!guardian.shouldStop(currentAddresses: ["10.0.0.2"]))
+        #expect(guardian.shouldStop(currentAddresses: ["192.168.1.5"]))
+    }
+}
+
+@Suite struct AutoPauseTests {
+    /// Plays lock events against a paused flag the way HostController does.
+    private struct Harness {
+        var autoPause = AutoPause()
+        var paused = false
+
+        mutating func lock() {
+            if autoPause.screenLocked(isPaused: paused) { paused = true }
+        }
+
+        mutating func unlock() {
+            if autoPause.screenUnlocked(isPaused: paused) { paused = false }
+        }
+
+        mutating func setByHand(_ value: Bool) {
+            autoPause.changedByHand()
+            paused = value
+        }
+    }
+
+    @Test func pausesOnLockAndResumesOnUnlock() {
+        var harness = Harness()
+        harness.lock()
+        #expect(harness.paused)
+        #expect(harness.autoPause.pausedByLock)
+        harness.unlock()
+        #expect(!harness.paused)
+        #expect(!harness.autoPause.pausedByLock)
+    }
+
+    @Test func aPauseChosenByHandSurvivesTheLock() {
+        var harness = Harness()
+        harness.setByHand(true)
+        harness.lock()
+        #expect(harness.paused)
+        #expect(!harness.autoPause.pausedByLock)
+        harness.unlock()
+        #expect(harness.paused, "the person paused it, so unlocking leaves it paused")
+    }
+
+    @Test func repeatedNotificationsAreHarmless() {
+        var harness = Harness()
+        // A lock can arrive as both screenIsLocked and a session switch.
+        harness.lock()
+        harness.lock()
+        #expect(harness.paused)
+        #expect(harness.autoPause.pausedByLock, "the second lock must not forget who paused")
+        harness.unlock()
+        #expect(!harness.paused)
+        harness.unlock()
+        #expect(!harness.paused)
+    }
+
+    @Test func unlockWithoutALockChangesNothing() {
+        var harness = Harness()
+        harness.unlock()
+        #expect(!harness.paused)
+        harness.setByHand(true)
+        harness.unlock()
+        #expect(harness.paused)
+    }
+
+    @Test func aChangeByHandWhileLockedWins() {
+        var harness = Harness()
+        harness.lock()
+        // Resumed by hand while the lock's pause was in effect.
+        harness.setByHand(false)
+        harness.unlock()
+        #expect(!harness.paused)
+        // Paused by hand while locked: the unlock must not resume.
+        harness.lock()
+        harness.setByHand(true)
+        harness.unlock()
+        #expect(harness.paused)
+    }
+
+    @Test func resumeIsSkippedIfSomethingElseAlreadyResumed() {
+        var autoPause = AutoPause()
+        let pause = autoPause.screenLocked(isPaused: false)
+        #expect(pause)
+        // Not paused any more by the time the unlock arrives.
+        let resume = autoPause.screenUnlocked(isPaused: false)
+        #expect(!resume)
+        #expect(!autoPause.pausedByLock)
     }
 }
 
@@ -194,85 +230,32 @@ import Testing
     }
 }
 
-@Suite struct SystemActionsTests {
-    @Test func refusesLocalAndScriptURLs() {
-        #expect(SystemActions.open("file:///etc/passwd") == false)
-        #expect(SystemActions.open("ssh://example.com") == false)
-        #expect(SystemActions.open("SMB://example.com/share") == false)
-        #expect(SystemActions.open("x-man-page://ls") == false)
-        #expect(SystemActions.open("javascript:alert(1)") == false)
-        #expect(SystemActions.open("javascript:alert(1)", allowShellLike: true) == false)
-        #expect(SystemActions.open("data:text/html,hi", allowShellLike: true) == false)
-        #expect(SystemActions.open("not a url") == false)
-        #expect(SystemActions.runShortcut("   ") == false)
-    }
-}
-
 @Suite struct LoginItemTests {
     @Test func refusesCopiesThatAreGoneAfterARestart() {
         // A mounted disk image is a read-only volume.
-        #expect(LoginItem.locationProblem(path: "/Volumes/CmdPalm 0.5.2/CmdPalm.app", onReadOnlyVolume: true) != nil)
-        let translocated = "/private/var/folders/ab/T/AppTranslocation/1234/d/CmdPalm.app"
+        #expect(LoginItem.locationProblem(path: "/Volumes/PalmLite 0.8.0/PalmLite.app", onReadOnlyVolume: true) != nil)
+        let translocated = "/private/var/folders/ab/T/AppTranslocation/1234/d/PalmLite.app"
         #expect(LoginItem.locationProblem(path: translocated, onReadOnlyVolume: false) != nil)
-        #expect(LoginItem.locationProblem(path: "/Applications/CmdPalm.app", onReadOnlyVolume: false) == nil)
+        #expect(LoginItem.locationProblem(path: "/Applications/PalmLite.app", onReadOnlyVolume: false) == nil)
         #expect(LoginItem.locationProblem(FileManager.default.temporaryDirectory) == nil)
     }
 }
 
 @Suite @MainActor struct QRCodeTests {
     @Test func encodesPairingLinks() throws {
-        let image = try #require(QRCodeView.image(for: "http://Studio.local:8790/#pair=abcdefghijklmnop"))
+        let image = try #require(QRCodeView.image(for: "https://Studio.local:8790/#pair=abcdefghijklmnop"))
         #expect(image.width == image.height)
         #expect(QRCodeView.image(for: "") == nil)
     }
 }
 
-@Suite struct PasteboardTests {
-    private func withBoard(_ body: (NSPasteboard, CmdPalm.Pasteboard) throws -> Void) rethrows {
-        let name = NSPasteboard.Name("app.cmdpalm.tests.\(UUID().uuidString)")
-        let board = NSPasteboard(name: name)
-        defer { board.releaseGlobally() }
-        try body(board, CmdPalm.Pasteboard(name: name))
-    }
-
-    private func copy(_ text: String, to board: NSPasteboard) {
-        board.clearContents()
-        board.setString(text, forType: .string)
-    }
-
-    @Test func restoresTheClipboardAfterAPaste() {
-        withBoard { board, pasteboard in
-            copy("mine", to: board)
-            #expect(pasteboard.beginPaste("typed"))
-            #expect(board.string(forType: .string) == "typed")
-            #expect(pasteboard.text() == nil, "pasted text is marked transient")
-            pasteboard.endPaste()
-            #expect(board.string(forType: .string) == "mine")
-        }
-    }
-
-    @Test func restoresAPendingPasteOnQuit() {
-        withBoard { board, pasteboard in
-            copy("mine", to: board)
-            #expect(pasteboard.beginPaste("first"))
-            #expect(pasteboard.beginPaste("second"))
-            pasteboard.endPendingPastes()
-            #expect(board.string(forType: .string) == "mine")
-            // The core's late restore must not undo anything copied since.
-            copy("later", to: board)
-            pasteboard.endPaste()
-            pasteboard.endPaste()
-            #expect(board.string(forType: .string) == "later")
-        }
-    }
-
-    @Test func keepsWhatWasCopiedDuringAPendingPaste() {
-        withBoard { board, pasteboard in
-            copy("mine", to: board)
-            #expect(pasteboard.beginPaste("typed"))
-            copy("newer", to: board)
-            pasteboard.endPendingPastes()
-            #expect(board.string(forType: .string) == "newer")
-        }
+@Suite struct CertificateFileTests {
+    @Test func writesTheCertificateForSharing() throws {
+        let data = Data([0x30, 0x82, 0x01, 0x0A])
+        let url = try #require(CertificateFile.writeTemporary(data))
+        defer { try? FileManager.default.removeItem(at: url) }
+        #expect(url.lastPathComponent == "PalmLite.crt")
+        #expect(try Data(contentsOf: url) == data)
+        #expect(CertificateFile.writeTemporary(Data()) == nil, "no certificate yet, nothing to share")
     }
 }

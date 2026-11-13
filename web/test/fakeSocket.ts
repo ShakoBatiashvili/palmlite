@@ -10,8 +10,6 @@ export class FakeSocket {
   bufferedAmount = 0
   sent: Record<string, unknown>[] = []
   binary: ArrayBuffer[] = []
-  acceptDeckSaves = false
-  deckRevision = 0
   onopen: (() => void) | null = null
   onclose: (() => void) | null = null
   onmessage: ((event: { data: unknown }) => void) | null = null
@@ -21,15 +19,7 @@ export class FakeSocket {
     FakeSocket.all.push(this)
   }
   send(data: unknown) {
-    if (typeof data === 'string') {
-      const message = JSON.parse(data)
-      this.sent.push(message)
-      if (this.acceptDeckSaves && message.t === 'deckSave') {
-        const revision = ++this.deckRevision
-        this.receive({ t: 'deck', deck: message.deck, revision })
-        this.receive({ t: 'deckSaved', id: message.id, ok: true, revision })
-      }
-    }
+    if (typeof data === 'string') this.sent.push(JSON.parse(data))
     else if (data instanceof ArrayBuffer) this.binary.push(data)
   }
   close() {
@@ -50,12 +40,11 @@ export class FakeSocket {
 
 export const welcome = {
   t: 'welcome',
-  v: 1,
+  v: 2,
   host: { name: 'Mac', version: '1.0', os: 'macOS' },
-  sessionKey: 'k',
-  features: { voice: false, shell: false, secure: false, permission: true },
-  deck: { version: 1, pages: [] },
+  features: { secure: true, permission: true },
   paused: false,
+  capsLock: false,
 }
 
 export const lastSocket = () => FakeSocket.all.at(-1)!

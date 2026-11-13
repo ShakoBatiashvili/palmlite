@@ -1,10 +1,12 @@
 // Network first: the page always comes from the Mac when it is reachable, so
-// a CmdPalm update on the Mac is picked up immediately. The cached copy only
+// a PalmLite update on the Mac is picked up immediately. The cached copy only
 // opens the app (and its "can't reach your Mac" screen) when the Mac is off
 // or slow to answer. Without a complete cached copy, a small offline page
 // stands in, so the app never opens to a blank screen.
-const CACHE = 'cmdpalm-shell'
+const CACHE = 'palmlite-shell'
 const OFFLINE = '/offline.html'
+/** The offline page's script: pages may only run scripts from files (CSP). */
+const OFFLINE_SCRIPT = '/offline.js'
 
 const assetsOf = (html) => Array.from(html.matchAll(/(?:src|href)="(\/assets\/[^"?#]+)/g), (m) => m[1])
 
@@ -12,7 +14,7 @@ const assetsOf = (html) => Array.from(html.matchAll(/(?:src|href)="(\/assets\/[^
 // never cached. Fetch them now, for the first time the Mac is unreachable.
 async function precache() {
   const cache = await caches.open(CACHE)
-  await cache.addAll([OFFLINE, '/icon.svg'])
+  await cache.addAll([OFFLINE, OFFLINE_SCRIPT, '/icon.svg'])
   const response = await fetch('/', { cache: 'no-store' })
   if (!response.ok) return
   const html = await response.clone().text()
@@ -24,7 +26,12 @@ self.addEventListener('install', (event) => {
   self.skipWaiting()
   event.waitUntil(precache().catch(() => {}))
 })
-self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()))
+// Drop caches this worker doesn't use, such as one left by an older build.
+async function activate() {
+  for (const name of await caches.keys()) if (name !== CACHE) await caches.delete(name)
+  await self.clients.claim()
+}
+self.addEventListener('activate', (event) => event.waitUntil(activate()))
 
 // Every build has new hashed asset names. When the page itself changes, drop
 // the previous build's assets; this build's lazy chunks are cached again as
@@ -96,6 +103,6 @@ self.addEventListener('fetch', (event) => {
   const request = event.request
   const url = new URL(request.url)
   if (request.method !== 'GET' || url.origin !== location.origin) return
-  if (url.pathname.startsWith('/api/') || url.pathname === '/ws' || url.pathname === '/cmdpalm.crt') return
+  if (url.pathname.startsWith('/api/') || url.pathname === '/ws' || url.pathname === '/palmlite.crt') return
   event.respondWith(respond(event))
 })

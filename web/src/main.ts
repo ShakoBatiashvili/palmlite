@@ -4,7 +4,6 @@ import { installDisplayTracking } from './lib/display'
 import { onMessage } from './lib/connection'
 import { installHardwareKeyboard } from './lib/hardware'
 import { checkHostVersion, installReloadOnStaleBuild } from './lib/reload'
-import { installSettingsSync } from './lib/settingsSync'
 import { installWakeLock } from './lib/wakeLock'
 import './style.css'
 
@@ -34,8 +33,6 @@ if (import.meta.env.PROD) {
 }
 trackViewport()
 installDisplayTracking()
-// Before mounting: App connects on mount, and the welcome may carry saved settings.
-installSettingsSync()
 createApp(App).mount('#app')
 installWakeLock()
 installHardwareKeyboard()

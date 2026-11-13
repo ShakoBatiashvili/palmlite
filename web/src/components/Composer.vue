@@ -1,14 +1,13 @@
 <script setup lang="ts">
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ClipboardPaste, CornerDownLeft, Delete, Eraser, Mic, Send, Square } from '@lucide/vue'
-import { computed, onBeforeUnmount, onDeactivated, ref } from 'vue'
-import { onMessage, send, state } from '@/lib/connection'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ClipboardPaste, CornerDownLeft, Delete, Eraser, Send } from '@lucide/vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { onMessage } from '@/lib/connection'
 import { haptic, holdPointer, keyHaptic } from '@/lib/haptics'
 import { useHeldPointers } from '@/lib/heldPointers'
-import { edit, keyDown, keyUp, modifiers, tap, tapChar, typeText } from '@/lib/input'
+import { edit, explainTooLong, keyDown, keyUp, modifiers, sendText, tap, tapChar, typeText } from '@/lib/input'
 import { Key } from '@/lib/keys'
 import { settings } from '@/lib/settings'
-import { diff, graphemes } from '@/lib/text'
-import { startVoice, stopVoice, voice, voiceSupported } from '@/lib/voice'
+import { diff, graphemes, tooLong } from '@/lib/text'
 import HapticSwitch from './HapticSwitch.vue'
 import ModifierStrip from './ModifierStrip.vue'
 
@@ -32,6 +31,13 @@ function syncLive() {
   // A waiting one-shot modifier turns a single typed character into a shortcut.
   if (modifiers.pending() && change.delete === 0 && graphemes(change.insert).length === 1 && tapChar(change.insert)) {
     text.value = sent
+    return
+  }
+  // The Mac refuses an insert this long (a big paste into the field): take
+  // it back out so later typing doesn't keep failing on it.
+  if (tooLong(change.insert)) {
+    text.value = sent
+    explainTooLong()
     return
   }
   modifiers.clearLatched()
@@ -103,35 +109,15 @@ function onCompositionEnd() {
   syncLive()
 }
 
-const voiceOk = computed(() => state.features.voice && voiceSupported())
-
-async function toggleVoice() {
-  if (voice.active) {
-    await stopVoice()
-    return
-  }
-  haptic('medium')
-  await startVoice((phrase) => {
-    const spaced = text.value && !/\s$/.test(text.value) ? ` ${phrase}` : phrase
-    text.value += spaced
-    if (live.value) syncLive()
-  })
-}
-
-// Also cancels a start still waiting for the microphone.
-const endVoice = () => void stopVoice()
-// Views stay alive when switching tabs; the microphone must not.
-onDeactivated(endVoice)
-onBeforeUnmount(endVoice)
-
-// Browsers only offer the clipboard on secure (HTTPS) pages.
+// Reads the phone's clipboard only when this button is tapped, and types it
+// on the Mac as characters. The Mac's clipboard is never read or changed.
 const canPaste = typeof navigator.clipboard?.readText === 'function'
 
 function pasteFromPhone() {
   navigator.clipboard
     .readText()
     .then((value) => {
-      if (value) send({ t: 'text', text: value, mode: 'paste' })
+      if (value && sendText(value, 'unicode')) haptic('light')
     })
     .catch(() => field.value?.focus())
 }
@@ -194,11 +180,6 @@ defineExpose({ focus: () => field.value?.focus() })
     </div>
 
     <div class="rounded-2xl border border-line bg-surface-2 focus-within:border-accent/60">
-      <div v-if="voice.active || voice.partial || voice.error" class="flex items-center gap-2 px-3 pt-2.5 text-[13px]" aria-live="polite">
-        <span v-if="voice.active" class="size-2 shrink-0 rounded-full bg-bad" :style="{ transform: `scale(${1 + voice.level * 2.5})` }" />
-        <span v-if="voice.error" class="text-bad">{{ voice.error }}</span>
-        <span v-else class="truncate text-muted">{{ voice.partial || 'Listening…' }}</span>
-      </div>
       <textarea
         ref="field"
         v-model="text"
@@ -231,7 +212,7 @@ defineExpose({ focus: () => field.value?.focus() })
           v-if="canPaste"
           type="button"
           class="grid size-8 place-items-center rounded-full text-muted"
-          aria-label="Paste the phone clipboard on the Mac"
+          aria-label="Type the phone’s clipboard on the Mac"
           @click="pasteFromPhone"
         >
           <ClipboardPaste :size="17" />
@@ -240,17 +221,6 @@ defineExpose({ focus: () => field.value?.focus() })
           <Eraser :size="17" />
         </button>
         <span class="flex-1" />
-        <button
-          v-if="voiceOk"
-          type="button"
-          class="grid size-9 place-items-center rounded-full transition-colors"
-          :class="voice.active ? 'bg-bad text-white' : 'bg-surface-3 text-text'"
-          :aria-label="voice.active ? 'Stop dictation' : 'Dictate'"
-          @click="toggleVoice"
-        >
-          <Square v-if="voice.active" :size="14" fill="currentColor" />
-          <Mic v-else :size="18" />
-        </button>
         <button
           v-if="!live"
           type="button"

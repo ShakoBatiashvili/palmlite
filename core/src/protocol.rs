@@ -4,13 +4,16 @@
 //! uses compact binary frames (see [`binary`]). `docs/PROTOCOL.md` documents
 //! the format and `web/src/lib/protocol.ts` mirrors these types; keep all three
 //! in sync and bump [`PROTOCOL_VERSION`] for incompatible changes.
+//!
+//! PalmLite: only trackpad, keyboard and media control exist on the wire.
+//! Anything else (deck actions, shell, apps, clipboard, voice, settings sync,
+//! PIN or approval pairing) fails to parse, so the Mac refuses it before any
+//! code runs.
 
 use serde::{Deserialize, Serialize};
 
-use crate::deck::Deck;
-use crate::prefs::SavedSettings;
-
-pub const PROTOCOL_VERSION: u32 = 1;
+/// 2: the PalmLite subset of CmdPalm's protocol 1.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Binary frame layouts (little-endian).
 pub mod binary {
@@ -27,8 +30,6 @@ pub mod binary {
     /// rotate (degrees, counterclockwise), 3 smart zoom (phase and value
     /// unused). Phases as for [`SCROLL`].
     pub const GESTURE: u8 = 0x05;
-    /// `[op, pcm: i16le...]` 16 kHz mono microphone audio for voice typing.
-    pub const AUDIO: u8 = 0x10;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
@@ -88,119 +89,6 @@ impl MediaKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, uniffi::Enum)]
-#[serde(rename_all = "camelCase")]
-pub enum AppOp {
-    /// Launch or bring to front.
-    #[default]
-    Open,
-    /// Hide when frontmost, otherwise bring to front.
-    Toggle,
-    Hide,
-    Quit,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SystemAction {
-    MissionControl,
-    AppExpose,
-    ShowDesktop,
-    Launchpad,
-    Spotlight,
-    /// Look up the word under the pointer, like a force click.
-    LookUp,
-    SpaceLeft,
-    SpaceRight,
-    AppSwitcher,
-    LockScreen,
-    SleepDisplay,
-    Sleep,
-    Screenshot,
-    ScreenshotArea,
-    ScreenshotTool,
-    ForceQuit,
-    EmojiPicker,
-    CloseWindow,
-    QuitApp,
-    Minimize,
-    HideApp,
-    Fullscreen,
-    Undo,
-    Redo,
-    Copy,
-    Cut,
-    Paste,
-    SelectAll,
-    Find,
-    NewTab,
-    CloseTab,
-    NextTab,
-    PreviousTab,
-    Back,
-    Forward,
-    Reload,
-    ZoomIn,
-    ZoomOut,
-    ActualSize,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum Action {
-    /// A key with modifiers, e.g. ⌘⇧4. `code` is the ANSI position; `char`
-    /// lets the Mac re-resolve letters for non-QWERTY layouts.
-    Keys {
-        code: u16,
-        #[serde(default)]
-        mods: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        char: Option<String>,
-    },
-    Text {
-        text: String,
-        #[serde(default)]
-        enter: bool,
-    },
-    Media {
-        key: MediaKey,
-    },
-    App {
-        id: String,
-        #[serde(default)]
-        op: AppOp,
-    },
-    Url {
-        url: String,
-    },
-    System {
-        name: SystemAction,
-    },
-    /// Runs a macOS Shortcuts automation by name.
-    Shortcut {
-        name: String,
-    },
-    /// Runs a shell command. Disabled unless allowed in the Mac settings.
-    Shell {
-        command: String,
-    },
-    Mouse {
-        button: MouseButton,
-        #[serde(default = "one")]
-        clicks: u8,
-    },
-    Delay {
-        ms: u32,
-    },
-    Sequence {
-        steps: Vec<Action>,
-    },
-}
-
-fn one() -> u8 {
-    1
-}
-
 fn yes() -> bool {
     true
 }
@@ -214,8 +102,6 @@ pub enum TextMode {
     /// Real key presses resolved through the Mac layout; works in apps that
     /// ignore Unicode events (games, VMs, remote desktops).
     Keystrokes,
-    /// Put the text on the clipboard and press ⌘V, then restore the clipboard.
-    Paste,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,10 +120,6 @@ pub enum AuthRequest {
     Token { token: String },
     /// One-time code embedded in the pairing QR code.
     Pair { code: String },
-    /// Six-digit PIN shown on the Mac.
-    Pin { pin: String },
-    /// Ask the person at the Mac to approve this device.
-    Approve,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -285,74 +167,20 @@ pub enum ClientMessage {
         #[serde(default)]
         mode: TextMode,
     },
-    /// Live dictation correction: delete `delete` characters before the caret,
+    /// Live typing correction: delete `delete` characters before the caret,
     /// then insert `insert`.
     Edit {
         delete: u32,
         insert: String,
     },
-    Action {
-        action: Action,
-        #[serde(default)]
-        id: Option<u32>,
-    },
     /// Release every key and button this device holds.
     Release,
-    Apps,
-    AppAction {
-        id: String,
-        op: AppOp,
-    },
-    DeckSave {
-        deck: Deck,
-        #[serde(default)]
-        id: Option<u32>,
-        #[serde(default)]
-        revision: Option<u64>,
-    },
     Volume {
         #[serde(default)]
         value: Option<f32>,
         #[serde(default)]
         muted: Option<bool>,
     },
-    ClipboardSet {
-        text: String,
-    },
-    ClipboardGet,
-    VoiceStart {
-        #[serde(default)]
-        locale: Option<String>,
-        #[serde(default)]
-        id: Option<u32>,
-    },
-    VoiceStop {
-        #[serde(default)]
-        cancel: bool,
-        #[serde(default)]
-        id: Option<u32>,
-    },
-    /// This device's own phone settings, to keep on the Mac.
-    SettingsSave {
-        settings: serde_json::Value,
-        updated_at: u64,
-    },
-    /// Other paired devices whose settings could be copied.
-    SettingsList,
-    SettingsCopy {
-        from: String,
-        #[serde(default)]
-        id: Option<u64>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SettingsSource {
-    pub id: String,
-    pub name: String,
-    pub model: String,
-    pub updated_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -366,8 +194,6 @@ pub struct HostInfo {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Features {
-    pub voice: bool,
-    pub shell: bool,
     pub secure: bool,
     pub permission: bool,
 }
@@ -402,28 +228,13 @@ pub struct KeyboardLayout {
     pub keys: Vec<KeyCap>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, uniffi::Record)]
-#[serde(rename_all = "camelCase")]
-pub struct AppEntry {
-    pub id: String,
-    pub name: String,
-    pub running: bool,
-    pub active: bool,
-    pub hidden: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DenyReason {
-    /// The trust token is unknown or was revoked; pair again.
+    /// The trust token is unknown, expired or was revoked; pair again.
     Unknown,
-    WrongPin,
-    /// The PIN isn't shown on the Mac right now, so it can't be used.
-    PinClosed,
+    /// The QR code expired or was already used.
     ExpiredCode,
-    Rejected,
-    Blocked,
-    Busy,
     Incompatible,
 }
 
@@ -435,62 +246,27 @@ pub enum NoticeLevel {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, uniffi::Enum)]
-#[serde(rename_all = "camelCase")]
-pub enum VoiceState {
-    Listening,
-    Stopped,
-    Unavailable,
-    Error,
-}
-
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "t", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ServerMessage {
     Welcome {
         v: u32,
         host: HostInfo,
-        /// Short-lived key for authenticated HTTP requests (app icons).
-        session_key: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         token: Option<String>,
         features: Features,
-        deck: Deck,
-        deck_revision: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         layout: Option<KeyboardLayout>,
         #[serde(skip_serializing_if = "Option::is_none")]
         volume: Option<VolumeState>,
         paused: bool,
         caps_lock: bool,
-        /// The settings this device saved on the Mac earlier.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        settings: Option<SavedSettings>,
     },
-    Pending,
     Denied {
         reason: DenyReason,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        retry_after: Option<u32>,
     },
     Pong {
         id: u32,
-    },
-    Apps {
-        apps: Vec<AppEntry>,
-    },
-    AppsChanged,
-    Deck {
-        deck: Deck,
-        revision: u64,
-    },
-    DeckSaved {
-        id: u32,
-        ok: bool,
-        revision: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
     },
     Layout {
         layout: KeyboardLayout,
@@ -511,36 +287,6 @@ pub enum ServerMessage {
         level: NoticeLevel,
         code: String,
         message: String,
-    },
-    Clipboard {
-        text: String,
-    },
-    Voice {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<u32>,
-        state: VoiceState,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        text: Option<String>,
-        #[serde(rename = "final")]
-        is_final: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
-    },
-    ActionResult {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<u32>,
-        ok: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
-    },
-    SettingsList {
-        devices: Vec<SettingsSource>,
-    },
-    Settings {
-        #[serde(flatten)]
-        saved: SavedSettings,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<u64>,
     },
     Bye {
         reason: String,
@@ -566,25 +312,19 @@ mod tests {
     #[test]
     fn parses_client_messages() {
         let hello: ClientMessage = serde_json::from_str(
-            r#"{"t":"hello","v":1,"device":{"id":"abc","name":"iPhone"},"auth":{"method":"pin","pin":"123456"}}"#,
+            r#"{"t":"hello","v":2,"device":{"id":"abc","name":"iPhone"},"auth":{"method":"pair","code":"xyz"}}"#,
         )
         .unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { remember: true, auth: AuthRequest::Pin { .. }, .. }));
+        assert!(matches!(hello, ClientMessage::Hello { remember: true, auth: AuthRequest::Pair { .. }, .. }));
 
         let key: ClientMessage = serde_json::from_str(r#"{"t":"key","code":0,"down":true}"#).unwrap();
         assert!(matches!(key, ClientMessage::Key { code: 0, down: true, mods: 0, repeat: true }));
 
-        let action: ClientMessage = serde_json::from_str(
-            r#"{"t":"action","action":{"kind":"sequence","steps":[{"kind":"keys","code":8,"mods":1},{"kind":"delay","ms":50},{"kind":"system","name":"missionControl"}]}}"#,
-        )
-        .unwrap();
-        let ClientMessage::Action { action: Action::Sequence { steps }, .. } = action else {
-            panic!("expected sequence");
-        };
-        assert_eq!(steps.len(), 3);
-
         let edit: ClientMessage = serde_json::from_str(r#"{"t":"edit","delete":2,"insert":"hé"}"#).unwrap();
         assert!(matches!(edit, ClientMessage::Edit { delete: 2, .. }));
+
+        let text: ClientMessage = serde_json::from_str(r#"{"t":"text","text":"hi","mode":"keystrokes"}"#).unwrap();
+        assert!(matches!(text, ClientMessage::Text { mode: TextMode::Keystrokes, .. }));
     }
 
     #[test]
@@ -594,9 +334,8 @@ mod tests {
 
     #[test]
     fn serializes_server_messages_with_camel_case_fields() {
-        let json = serde_json::to_string(&ServerMessage::Denied { reason: DenyReason::WrongPin, retry_after: Some(4) })
-            .unwrap();
-        assert_eq!(json, r#"{"t":"denied","reason":"wrongPin","retryAfter":4}"#);
+        let json = serde_json::to_string(&ServerMessage::Denied { reason: DenyReason::ExpiredCode }).unwrap();
+        assert_eq!(json, r#"{"t":"denied","reason":"expiredCode"}"#);
 
         let json = serde_json::to_string(&ServerMessage::Volume(VolumeState { value: 0.5, muted: false })).unwrap();
         assert_eq!(json, r#"{"t":"volume","value":0.5,"muted":false}"#);
@@ -606,19 +345,34 @@ mod tests {
             r#"{"t":"capsLock","on":true}"#
         );
 
-        let json = serde_json::to_string(&ServerMessage::Voice {
-            id: None,
-            state: VoiceState::Listening,
-            text: Some("hi".into()),
-            is_final: false,
-            message: None,
-        })
-        .unwrap();
-        assert_eq!(json, r#"{"t":"voice","state":"listening","text":"hi","final":false}"#);
-
         let json = serde_json::to_string(&ServerMessage::Bye { reason: "x".into(), reconnect: false }).unwrap();
         assert_eq!(json, r#"{"t":"bye","reason":"x"}"#);
         let json = serde_json::to_string(&ServerMessage::Bye { reason: "x".into(), reconnect: true }).unwrap();
         assert_eq!(json, r#"{"t":"bye","reason":"x","reconnect":true}"#);
+    }
+
+    /// Everything but trackpad, keyboard and media is gone from the wire: the
+    /// Mac refuses these before any code runs.
+    #[test]
+    fn removed_features_do_not_parse() {
+        for removed in [
+            r#"{"t":"action","action":{"kind":"shell","command":"true"}}"#,
+            r#"{"t":"action","action":{"kind":"url","url":"https://example.com"}}"#,
+            r#"{"t":"apps"}"#,
+            r#"{"t":"appAction","id":"com.apple.Safari","op":"open"}"#,
+            r#"{"t":"deckSave","deck":{"version":1,"pages":[]}}"#,
+            r#"{"t":"clipboardGet"}"#,
+            r#"{"t":"clipboardSet","text":"x"}"#,
+            r#"{"t":"voiceStart"}"#,
+            r#"{"t":"voiceStop"}"#,
+            r#"{"t":"settingsSave","settings":{},"updatedAt":1}"#,
+            r#"{"t":"settingsList"}"#,
+            r#"{"t":"settingsCopy","from":"x"}"#,
+            r#"{"t":"text","text":"x","mode":"paste"}"#,
+            r#"{"t":"hello","v":2,"device":{"id":"a","name":"b"},"auth":{"method":"pin","pin":"123456"}}"#,
+            r#"{"t":"hello","v":2,"device":{"id":"a","name":"b"},"auth":{"method":"approve"}}"#,
+        ] {
+            assert!(serde_json::from_str::<ClientMessage>(removed).is_err(), "{removed}");
+        }
     }
 }

@@ -5,7 +5,7 @@ import SideRail from '@/components/SideRail.vue'
 import StatusBar from '@/components/StatusBar.vue'
 import TabBar from '@/components/TabBar.vue'
 import Toasts from '@/components/Toasts.vue'
-import { connect, disconnect, state } from '@/lib/connection'
+import { connect, state } from '@/lib/connection'
 import { token } from '@/lib/device'
 import { layout } from '@/lib/layout'
 import { pairingLink } from '@/lib/pairing'
@@ -17,11 +17,9 @@ import TrackpadView from '@/views/TrackpadView.vue'
 
 // Less-used sections load on first visit to keep startup fast on phones.
 const KeyboardView = lazy(() => import('@/views/KeyboardView.vue'))
-const DeckView = lazy(() => import('@/views/DeckView.vue'))
-const AppsView = lazy(() => import('@/views/AppsView.vue'))
 const MediaView = lazy(() => import('@/views/MediaView.vue'))
 
-const views = { trackpad: TrackpadView, keyboard: KeyboardView, deck: DeckView, apps: AppsView, media: MediaView }
+const views = { trackpad: TrackpadView, keyboard: KeyboardView, media: MediaView }
 
 const showSettings = ref(false)
 
@@ -94,7 +92,7 @@ onMounted(() => {
           >
             <div>
               <div class="text-[17px] font-semibold">Paused on the Mac</div>
-              <p class="mt-1 text-[14px] text-muted">Resume from the CmdPalm menu in the Mac’s menu bar.</p>
+              <p class="mt-1 text-[14px] text-muted">Resume from the PalmLite menu in the Mac’s menu bar.</p>
             </div>
           </div>
           <OfflineView v-if="lost" :patience="0" class="absolute inset-0 z-20" />

@@ -13,11 +13,8 @@ import {
   GestureKind,
   encodeScroll,
   encodeTouch,
-  type Action,
-  type AppEntry,
   type AuthRequest,
   type ClientMessage,
-  type Deck,
   type DenyReason,
   type Features,
   type ServerMessage,
@@ -26,9 +23,8 @@ import {
 import { settings } from './settings'
 
 export type Status =
-  | 'idle' // never paired on this origin
+  | 'idle' // not paired, or disconnected until the person reconnects
   | 'connecting'
-  | 'pending' // waiting for approval on the Mac
   | 'connected'
   | 'reconnecting'
   | 'denied'
@@ -52,21 +48,16 @@ export const state = reactive({
   status: 'idle' as Status,
   hostName: '',
   hostVersion: '',
-  features: { voice: false, shell: false, secure: false, permission: true } as Features,
-  deck: null as Deck | null,
-  deckRevision: undefined as number | undefined,
+  features: { secure: true, permission: true } as Features,
   volume: null as VolumeState | null,
   paused: false,
   /** Caps Lock on the Mac, so the keyboard can show it like the key's light. */
   capsLock: false,
-  sessionKey: '',
-  denied: null as { reason: DenyReason; retryAfter?: number } | null,
+  denied: null as { reason: DenyReason } | null,
   byeReason: '',
   latency: 0,
   attempts: 0,
   notices: [] as Notice[],
-  apps: [] as AppEntry[],
-  appsLoaded: false,
 })
 
 export const labels = shallowRef(new LabelMap())
@@ -91,8 +82,6 @@ let openedAt = 0
 let pingId = 0
 let pingSent = new Map<number, number>()
 let noticeId = 0
-let actionId = 0
-const pendingActions = new Map<number, { resolve: (r: { ok: boolean; message?: string }) => void; timer: ReturnType<typeof setTimeout> }>()
 
 export function notify(message: string, level: Notice['level'] = 'info', code?: string) {
   // Repeated warnings (e.g. secure input) replace the previous one.
@@ -106,9 +95,15 @@ export function dismiss(id: number) {
   state.notices = state.notices.filter((n) => n.id !== id)
 }
 
-function socketUrl(): string {
-  const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
-  return `${scheme}://${location.host}/ws`
+/**
+ * The control socket on the Mac that served this page. The Mac refuses it
+ * over plain HTTP and only serves this page over HTTPS. The dev server alone
+ * serves the page over HTTP, and proxies the socket to the Mac over TLS (see
+ * vite.config.ts).
+ */
+export function socketUrl(page: Pick<Location, 'protocol' | 'host'> = location, dev: boolean = import.meta.env.DEV): string {
+  const scheme = dev && page.protocol === 'http:' ? 'ws' : 'wss'
+  return `${scheme}://${page.host}/ws`
 }
 
 function clearTimers() {
@@ -118,14 +113,6 @@ function clearTimers() {
   heartbeat = undefined
   retryTimer = undefined
   openTimer = undefined
-}
-
-function settleActions() {
-  for (const { resolve, timer } of pendingActions.values()) {
-    clearTimeout(timer)
-    resolve({ ok: false, message: 'Lost the connection to the Mac.' })
-  }
-  pendingActions.clear()
 }
 
 function teardown() {
@@ -140,12 +127,11 @@ function teardown() {
     ws = null
   }
   pointer.reset()
-  settleActions()
 }
 
 /** Connect with the stored token, or with `auth` when pairing. */
 export function connect(auth?: AuthRequest) {
-  // A pairing in progress (code, PIN or approval) wins over the saved token.
+  // Pairing with a QR code wins over the saved token.
   if (!auth && (ws || retryTimer) && pendingAuth && pendingAuth.method !== 'token') return
   const saved = token.get()
   const request: AuthRequest | null = auth ?? (saved ? { method: 'token', token: saved } : null)
@@ -178,8 +164,7 @@ function open(request: AuthRequest) {
     clearTimeout(openTimer)
     openTimer = undefined
     lastHeard = Date.now()
-    // The Mac answers pings while an approval is pending, so a link that dies
-    // before the welcome is caught too.
+    // A link that dies before the welcome is caught too.
     startHeartbeat()
     const hello: ClientMessage = {
       t: 'hello',
@@ -220,7 +205,7 @@ function connectionLost() {
     scheduleReconnect()
     return
   }
-  // Until the Mac answers, it hasn't used the code or PIN, so the same one can be tried again.
+  // Until the Mac answers, it hasn't used the code, so the same one can be tried again.
   if (!answered && ++pairTries < PAIR_ATTEMPTS) {
     retryTimer = setTimeout(() => open(request), PAIR_RETRY_MS)
     return
@@ -228,16 +213,13 @@ function connectionLost() {
   pendingAuth = null
   state.status = 'idle'
   if (state.byeReason) return
-  if (answered) {
-    state.byeReason = 'Lost the connection to the Mac while waiting for approval. Check that this phone is on the same network as the Mac, then try again.'
-  } else {
-    const next = request.method === 'pair' ? 'scan the QR code again' : 'try again'
-    state.byeReason = `Couldn’t reach the Mac. Check that this phone is on the same network as the Mac, then ${next}.`
-  }
+  state.byeReason = answered
+    ? 'Lost the connection to the Mac while pairing. Check that this phone is on the same network as the Mac, then scan the QR code again.'
+    : 'Couldn’t reach the Mac. Check that this phone is on the same network as the Mac, then scan the QR code again.'
 }
 
 function scheduleReconnect() {
-  // Pairing codes and PINs are single-use; only tokens reconnect on their own.
+  // Pairing codes are single-use; only tokens reconnect on their own.
   if (!token.get()) {
     if (state.status !== 'denied') state.status = 'idle'
     return
@@ -275,11 +257,6 @@ export function disconnect(forget: boolean) {
   teardown()
   pendingAuth = null
   state.attempts = 0
-  // The next Mac has its own apps.
-  if (forget) {
-    state.apps = []
-    state.appsLoaded = false
-  }
 }
 
 function handle(message: ServerMessage) {
@@ -292,25 +269,19 @@ function handle(message: ServerMessage) {
       lastHost.set(message.host.name)
       state.hostVersion = message.host.version
       state.features = message.features
-      state.deck = message.deck
-      state.deckRevision = message.deckRevision
       state.volume = message.volume ?? null
       state.paused = message.paused
-      state.capsLock = message.capsLock ?? false
-      state.sessionKey = message.sessionKey
+      state.capsLock = message.capsLock === true
       labels.value = new LabelMap(message.layout)
       pendingAuth = null
       break
     }
-    case 'pending':
-      state.status = 'pending'
-      break
     case 'denied':
-      // Other reasons (a version mismatch after a Mac update, a busy Mac) leave the pairing intact.
+      // A version mismatch after a Mac update leaves the pairing intact.
       if (pendingAuth?.method === 'token' && message.reason === 'unknown') token.set(null)
-      state.denied = { reason: message.reason, retryAfter: message.retryAfter }
+      state.denied = { reason: message.reason }
       state.status = message.reason === 'unknown' ? 'idle' : 'denied'
-      if (message.reason === 'unknown') state.byeReason = 'This device is no longer paired with the Mac. Pair it again.'
+      if (message.reason === 'unknown') state.byeReason = 'This device is no longer paired with the Mac. Scan the pairing QR code on the Mac to pair it again.'
       break
     case 'pong': {
       const sent = pingSent.get(message.id)
@@ -321,14 +292,6 @@ function handle(message: ServerMessage) {
       }
       break
     }
-    case 'apps':
-      state.apps = message.apps
-      state.appsLoaded = true
-      break
-    case 'deck':
-      state.deck = message.deck
-      state.deckRevision = message.revision
-      break
     case 'layout':
       labels.value = new LabelMap(message.layout)
       break
@@ -350,17 +313,6 @@ function handle(message: ServerMessage) {
     case 'notice':
       notify(message.message, message.level, message.code)
       break
-    case 'actionResult': {
-      const pending = message.id !== undefined ? pendingActions.get(message.id) : undefined
-      if (pending) {
-        clearTimeout(pending.timer)
-        pendingActions.delete(message.id!)
-        pending.resolve({ ok: message.ok, message: message.message })
-      } else if (!message.ok && message.message) {
-        notify(message.message, 'error')
-      }
-      break
-    }
     case 'bye':
       state.byeReason = message.reason
       if (!message.reconnect) {
@@ -422,30 +374,6 @@ export function sendBinary(data: ArrayBuffer): boolean {
   if (!ws || ws.readyState !== WebSocket.OPEN || state.status !== 'connected') return false
   ws.send(data)
   return true
-}
-
-/** Run an action and resolve with the Mac's result. */
-export function runAction(action: Action): Promise<{ ok: boolean; message?: string }> {
-  const id = ++actionId
-  return new Promise((resolve) => {
-    if (!send({ t: 'action', action, id })) {
-      resolve({ ok: false, message: 'Not connected to the Mac.' })
-      return
-    }
-    // The Mac answers every action with an id, but a long one (a shell
-    // command, a queue of steps) may still be running: stop waiting without
-    // calling it a failure. A late failure still arrives as an error notice.
-    const timer = setTimeout(() => {
-      pendingActions.delete(id)
-      resolve({ ok: true })
-    }, 15000)
-    pendingActions.set(id, { resolve, timer })
-  })
-}
-
-export function iconUrl(appId: string, size = 128): string {
-  const params = new URLSearchParams({ id: appId, size: String(Math.round(size * Math.min(devicePixelRatio || 2, 3))), k: state.sessionKey })
-  return `/api/icon?${params}`
 }
 
 /**

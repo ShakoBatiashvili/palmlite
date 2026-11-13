@@ -1,12 +1,10 @@
 //! Types shared with Swift through UniFFI.
 
-use crate::protocol::{AppEntry, AppOp, VoiceState};
-
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct HostConfig {
     /// Preferred TCP port. If it is taken the next free port is used.
     pub port: u16,
-    /// Where pairing data, the deck and certificates are stored.
+    /// Where pairing data and certificates are stored.
     pub data_dir: String,
     /// Directory containing the built web client.
     pub web_root: String,
@@ -17,15 +15,6 @@ pub struct HostConfig {
     pub app_version: String,
     /// Address used in the pairing link.
     pub link_host: LinkHost,
-    /// Believe `X-Forwarded-*` headers on connections from this Mac, for a
-    /// reverse proxy in front of CmdPalm. Off by default.
-    pub allow_local_proxy: bool,
-    pub allow_pin: bool,
-    pub allow_approval: bool,
-    /// Lets deck buttons run shell commands. Off by default.
-    pub allow_shell: bool,
-    /// Whether the Mac can transcribe speech streamed from the phone.
-    pub voice_available: bool,
 }
 
 /// Which address the pairing link and QR code use.
@@ -35,27 +24,20 @@ pub enum LinkHost {
     HostName,
     /// The current LAN IP address, for networks without mDNS.
     IpAddress,
-    /// An address chosen by the person: another of the Mac's addresses (a
-    /// VPN's, say), a name from their own DNS, or a URL such as
-    /// `https://mac.example.com` for a reverse proxy. Its host name is also
-    /// accepted by the server.
-    Custom { address: String },
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct PairingInfo {
-    /// Link encoded in the QR code. Contains the one-time pairing code in the
-    /// URL fragment so it never reaches server logs or proxies.
+    /// Step 2 QR code: the HTTPS app with the one-time pairing code in the URL
+    /// fragment, so it never reaches server logs.
     pub link: String,
-    /// Address to type by hand, without the pairing code.
-    pub address: String,
+    /// Step 1 QR code: the plain-HTTP page that hands out the certificate.
+    pub setup_link: String,
+    /// The HTTPS address to type by hand, without the pairing code.
     pub secure_address: String,
-    pub pin: String,
     pub expires_in_secs: u32,
     pub port: u16,
     pub addresses: Vec<String>,
-    /// The subset of `addresses` on VPN interfaces.
-    pub vpn_addresses: Vec<String>,
     pub ca_fingerprint: String,
 }
 
@@ -67,16 +49,7 @@ pub struct ConnectedDevice {
     pub model: String,
     pub address: String,
     pub connected_at: i64,
-    pub secure: bool,
     pub remembered: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
-pub struct ApprovalRequest {
-    pub id: u64,
-    pub device_name: String,
-    pub model: String,
-    pub address: String,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
@@ -92,13 +65,6 @@ pub enum HostEvent {
     SessionsChanged,
     DevicesChanged,
     PairingChanged,
-    ApprovalRequested {
-        request: ApprovalRequest,
-    },
-    /// The request was answered elsewhere or the device gave up.
-    ApprovalEnded {
-        id: u64,
-    },
     Paired {
         name: String,
     },
@@ -108,49 +74,13 @@ pub enum HostEvent {
     },
 }
 
-/// Actions that need AppKit or other system services.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum NativeCommand {
-    MissionControl,
-    Launchpad,
-    LockScreen,
-    SleepDisplay,
-    Sleep,
-}
-
 /// Implemented in Swift. Called from background threads; implementations
 /// must be thread-safe and must not call back into [`crate::host::CoreHost`]
 /// synchronously from the main thread while waiting on these calls.
 #[uniffi::export(with_foreign)]
 pub trait HostDelegate: Send + Sync {
     fn on_event(&self, event: HostEvent);
-    fn list_apps(&self) -> Vec<AppEntry>;
-    /// PNG data for an app icon at `size` pixels.
-    fn app_icon(&self, id: String, size: u32) -> Option<Vec<u8>>;
-    fn app_action(&self, id: String, op: AppOp) -> bool;
-    fn open_url(&self, url: String) -> bool;
-    fn native(&self, command: NativeCommand) -> bool;
-    fn run_shortcut(&self, name: String) -> bool;
     fn set_volume(&self, value: Option<f32>, muted: Option<bool>);
-    fn clipboard_text(&self) -> Option<String>;
-    fn set_clipboard_text(&self, text: String);
-    /// Save the clipboard and replace it with `text` for a paste.
-    fn begin_paste(&self, text: String) -> bool;
-    /// Restore the clipboard saved by [`HostDelegate::begin_paste`].
-    fn end_paste(&self);
-    fn voice_start(&self, session: u64, locale: Option<String>, request_id: Option<u32>) -> bool;
-    /// 16 kHz mono signed 16-bit little-endian PCM.
-    fn voice_audio(&self, session: u64, pcm: Vec<u8>);
-    fn voice_stop(&self, session: u64, cancel: bool);
-}
-
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
-pub struct VoiceUpdate {
-    pub request_id: Option<u32>,
-    pub state: VoiceState,
-    pub text: Option<String>,
-    pub is_final: bool,
-    pub message: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]

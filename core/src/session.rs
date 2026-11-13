@@ -1,120 +1,45 @@
 //! One WebSocket connection from a device: authentication, then the control
-//! loop that turns messages into input, actions and replies.
+//! loop that turns messages into input.
 
+use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::actions::{self, Job};
-use crate::api::{ApprovalRequest, ConnectedDevice, HostEvent};
+use crate::api::{ConnectedDevice, HostEvent};
 use crate::auth::{self, Verdict};
-use crate::deck::validate_action;
-use crate::host::{LiveSession, Outgoing, PendingApproval, STOPPED_SHARING, Shared};
+use crate::host::{LiveSession, Outgoing, STOPPED_SHARING, Shared};
 use crate::input::{Command, GestureKind, Input, SessionId, TypeMode};
 use crate::keycodes::{MAX_KEYCODE, mods};
-use crate::prefs::SavedSettings;
 use crate::protocol::{
-    Action, AuthRequest, ClientMessage, DenyReason, DeviceInfo, HostInfo, NoticeLevel, PROTOCOL_VERSION, ServerMessage,
-    SettingsSource, TextMode, VoiceState, binary,
+    AuthRequest, ClientMessage, DenyReason, DeviceInfo, HostInfo, NoticeLevel, PROTOCOL_VERSION, ServerMessage,
+    TextMode, binary,
 };
-use crate::server::{deck_ticket, save_deck_version};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Clients ping every two seconds; a connection silent this long is dead
 /// (e.g. the phone locked or left Wi-Fi without closing the socket).
 const DEAD_AFTER: Duration = Duration::from_secs(8);
-const MAX_PENDING_APPROVALS: usize = 3;
-const MAX_TEXT: usize = 64 * 1024;
-const ACTION_QUEUE: usize = 32;
-const MAX_IN_FLIGHT: usize = 8;
+/// Text typed from the phone in one message. Typing is key by key, so more
+/// than this would only queue up minutes of typing on the Mac.
+pub(crate) const MAX_TEXT: usize = 4 * 1024;
+/// Text a device may have waiting to be typed. Typing key by key is slow, so
+/// without this a phone could queue text faster than the Mac types it, using
+/// memory and typing on long after it stopped sending.
+pub(crate) const MAX_QUEUED_TEXT: usize = 16 * 1024;
+const MAX_IN_FLIGHT: usize = 4;
 /// A device that stops reading would otherwise block the session loop, and
 /// with it heartbeats, Disconnect and shutdown.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
-/// Voice starts a device may have waiting at once.
-const MAX_VOICE_STARTS: usize = 4;
-/// How long a device's next message may wait for its paste's ⌘V to be
-/// queued, should the clipboard be slow to take the text.
-const PASTE_QUEUE_TIMEOUT: Duration = Duration::from_secs(3);
-
-enum VoiceOp {
-    Start { locale: Option<String>, request_id: Option<u32>, epoch: u64 },
-    Stop { cancel: bool, request_id: Option<u32> },
-}
-
-/// Runs voice starts and stops one at a time, in the order they arrived, so
-/// a quick start then stop, or a disconnect during a start, can't end with
-/// recognition still running. Exits once the session drops its sender.
-async fn voice_worker(
-    shared: Arc<Shared>,
-    id: SessionId,
-    mut ops: mpsc::UnboundedReceiver<VoiceOp>,
-    starts: Arc<AtomicUsize>,
-) {
-    while let Some(op) = ops.recv().await {
-        let shared = shared.clone();
-        let starts = starts.clone();
-        let _ = tokio::task::spawn_blocking(move || match op {
-            VoiceOp::Start { locale, request_id, epoch } => {
-                let mut voices = shared.voices();
-                starts.fetch_sub(1, AtomicOrdering::SeqCst);
-                if shared.voice_epoch.load(AtomicOrdering::SeqCst) != epoch
-                    || shared.should_stop(id)
-                    || !shared.config().voice_available
-                {
-                    return;
-                }
-                let started = shared.delegate.voice_start(id, locale, request_id);
-                if started {
-                    voices.active.insert(id, request_id);
-                    let accepted = voices.accepted.entry(id).or_default();
-                    if !accepted.contains(&request_id) {
-                        accepted.push(request_id);
-                    }
-                    if accepted.len() > 8 {
-                        accepted.remove(0);
-                    }
-                }
-                if !started {
-                    shared.send_to(
-                        id,
-                        voice(
-                            request_id,
-                            VoiceState::Unavailable,
-                            Some("Couldn't start speech recognition on the Mac."),
-                        ),
-                    );
-                }
-            }
-            VoiceOp::Stop { cancel, request_id } => {
-                let mut voices = shared.voices();
-                if cancel {
-                    if request_id.is_none() {
-                        voices.accepted.remove(&id);
-                    } else if let Some(accepted) = voices.accepted.get_mut(&id) {
-                        accepted.retain(|value| *value != request_id);
-                    }
-                }
-                if voices.active.get(&id).is_some_and(|active| request_id.is_none() || *active == request_id) {
-                    shared.delegate.voice_stop(id, cancel);
-                    if cancel {
-                        voices.active.remove(&id);
-                    }
-                }
-            }
-        })
-        .await;
-    }
-}
 
 type WsSink<S> = SplitSink<WebSocketStream<S>, Message>;
 type WsStream<S> = SplitStream<WebSocketStream<S>>;
@@ -152,17 +77,14 @@ struct Authorized {
     name: String,
 }
 
-struct Refusal(DenyReason, Option<Duration>);
-
-fn deny(reason: DenyReason, retry: Option<Duration>) -> ServerMessage {
-    ServerMessage::Denied { reason, retry_after: retry.map(|d| d.as_secs().max(1) as u32) }
+fn deny(reason: DenyReason) -> ServerMessage {
+    ServerMessage::Denied { reason }
 }
 
 pub(crate) async fn run<S>(
     shared: Arc<Shared>,
     ws: WebSocketStream<S>,
     peer: IpAddr,
-    secure: bool,
     mut shutdown: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -175,24 +97,18 @@ pub(crate) async fn run<S>(
     let ClientMessage::Hello { v, device, auth, remember } = hello else {
         return close(&mut sink, bye("Expected a hello message.", false)).await;
     };
-    if v != PROTOCOL_VERSION {
-        return close(&mut sink, deny(DenyReason::Incompatible, None)).await;
-    }
-    if !valid_device_id(&device.id) {
-        return close(&mut sink, deny(DenyReason::Incompatible, None)).await;
+    if v != PROTOCOL_VERSION || !valid_device_id(&device.id) {
+        return close(&mut sink, deny(DenyReason::Incompatible)).await;
     }
 
-    let authorized = match authenticate(&shared, &device, auth, remember, peer, &mut sink, &mut stream).await {
+    let authorized = match authenticate(&shared, &device, auth, remember, peer).await {
         Ok(authorized) => authorized,
-        Err(Some(Refusal(reason, retry))) => return close(&mut sink, deny(reason, retry)).await,
-        Err(None) => return,
+        Err(reason) => return close(&mut sink, deny(reason)).await,
     };
 
     let id = shared.next_id();
-    let key = auth::random_token(18);
     let (tx, mut outgoing) = mpsc::unbounded_channel();
     let config = shared.config();
-    let saved_settings = if authorized.remembered { shared.device_settings().get(&device.id).cloned() } else { None };
     let welcome = 'welcome: {
         let mut state = shared.state();
         // Checked under the same lock as the insert, so a device removed on
@@ -210,16 +126,14 @@ pub(crate) async fn run<S>(
                     model: auth::clean(&device.model, 64),
                     address: peer.to_string(),
                     connected_at: auth::unix_now(),
-                    secure,
                     remembered: authorized.remembered,
                 },
-                key: key.clone(),
                 tx,
             },
         );
-        // Read once the session is listed, so a settings or permission change
-        // that misses this read still sends it the new features.
-        let features = shared.features(secure);
+        // Read once the session is listed, so a permission change that misses
+        // this read still sends it the new features.
+        let features = shared.features();
         Some(ServerMessage::Welcome {
             v: PROTOCOL_VERSION,
             host: HostInfo {
@@ -227,20 +141,16 @@ pub(crate) async fn run<S>(
                 version: config.app_version.clone(),
                 os: "macOS".into(),
             },
-            session_key: key,
             token: authorized.token,
             features,
-            deck: state.deck.clone(),
-            deck_revision: state.deck_revision,
             layout: state.layout.clone(),
             volume: state.volume,
             paused: state.paused,
             caps_lock: state.caps_lock,
-            settings: saved_settings,
         })
     };
     let Some(welcome) = welcome else {
-        return close(&mut sink, deny(DenyReason::Unknown, None)).await;
+        return close(&mut sink, deny(DenyReason::Unknown)).await;
     };
     if authorized.newly_paired {
         shared.emit(HostEvent::Paired { name: authorized.name.clone() });
@@ -249,27 +159,18 @@ pub(crate) async fn run<S>(
         }
     }
     shared.emit(HostEvent::SessionsChanged);
-    tracing::info!(session = id, device = %authorized.name, %peer, secure, "device connected");
+    tracing::info!(session = id, device = %authorized.name, %peer, "device connected");
 
-    let (jobs, job_rx) = mpsc::channel(ACTION_QUEUE);
-    let worker = tokio::spawn(actions::worker(shared.clone(), id, job_rx));
-    let (voice_ops, voice_rx) = mpsc::unbounded_channel();
-    let voice_starts = Arc::new(AtomicUsize::new(0));
-    tokio::spawn(voice_worker(shared.clone(), id, voice_rx, voice_starts.clone()));
+    let (typed_tx, typed_rx) = std::sync::mpsc::channel();
     let mut conn = Connection {
         shared: shared.clone(),
         id,
-        device_id: device.id.clone(),
-        remembered: authorized.remembered,
-        jobs,
-        voice_ops,
-        voice_starts,
-        voice: None,
         last_heard: Instant::now(),
-        in_flight: Arc::new(AtomicUsize::new(0)),
-        apps_requested: 0,
-        apps_sent: Arc::new(Mutex::new(0)),
-        paste_queued: None,
+        in_flight: Arc::default(),
+        typed_tx,
+        typed_rx,
+        queued: VecDeque::new(),
+        queued_bytes: 0,
     };
 
     if send(&mut sink, &welcome).await {
@@ -287,11 +188,6 @@ pub(crate) async fn run<S>(
                     };
                     if let Some(reply) = reply && !send(&mut sink, &reply).await {
                         break;
-                    }
-                    // What the device sends after a paste must not reach the
-                    // engine before the paste's ⌘V.
-                    if let Some(queued) = conn.paste_queued.take() {
-                        let _ = timeout(PASTE_QUEUE_TIMEOUT, queued).await;
                     }
                 }
                 out = outgoing.recv() => match out {
@@ -317,32 +213,22 @@ pub(crate) async fn run<S>(
         }
     }
 
-    // Stop typing and running deck actions before releasing held input.
+    // Stop typing before releasing held input.
     shared.interrupts.end(id);
     shared.state().sessions.remove(&id);
     shared.engine(Command::EndSession(id));
-    worker.abort();
-    let _ = conn.voice_ops.send(VoiceOp::Stop { cancel: true, request_id: None });
-    // Dropping the sender lets the voice worker finish what is queued, then exit.
-    drop(conn);
     shared.emit(HostEvent::SessionsChanged);
     tracing::info!(session = id, "device disconnected");
 }
 
-/// `Err(None)` means the device went away; `Err(Some(m))` is a refusal.
-async fn authenticate<S>(
+async fn authenticate(
     shared: &Arc<Shared>,
     device: &DeviceInfo,
     request: AuthRequest,
     remember: bool,
     peer: IpAddr,
-    sink: &mut WsSink<S>,
-    stream: &mut WsStream<S>,
-) -> Result<Authorized, Option<Refusal>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let result = authorize(shared, device, request, remember, peer, sink, stream).await;
+) -> Result<Authorized, DenyReason> {
+    let result = authorize(shared, device, request, remember, peer);
     // Pairing and reconnecting change the trusted devices. Saving them syncs
     // to disk, so it runs off the network threads.
     let saving = shared.clone();
@@ -350,29 +236,13 @@ where
     result
 }
 
-async fn authorize<S>(
+fn authorize(
     shared: &Arc<Shared>,
     device: &DeviceInfo,
     request: AuthRequest,
     remember: bool,
     peer: IpAddr,
-    sink: &mut WsSink<S>,
-    stream: &mut WsStream<S>,
-) -> Result<Authorized, Option<Refusal>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let config = shared.config();
-    let now = Instant::now();
-    let fallback_name = || {
-        let name = auth::clean(&device.name, 64);
-        if name.is_empty() { "Unnamed device".to_string() } else { name }
-    };
-    let accept = |shared: &Shared| {
-        let name = fallback_name();
-        let token = remember.then(|| shared.state().trust.issue(device, peer));
-        Ok(Authorized { token, remembered: remember, newly_paired: true, name })
-    };
+) -> Result<Authorized, DenyReason> {
     match request {
         AuthRequest::Token { token } => {
             let found = shared.state().trust.verify(device, &token, peer);
@@ -383,135 +253,36 @@ where
                     newly_paired: false,
                     name: auth::visible_name(&trusted.name),
                 }),
-                None => Err(Some(Refusal(DenyReason::Unknown, None))),
+                None => Err(DenyReason::Unknown),
             }
         }
         AuthRequest::Pair { code } => {
-            let verdict = shared.state().pairing.check_code(&code, now);
+            let verdict = shared.state().pairing.check_code(&code, Instant::now());
             match verdict {
                 Verdict::Accepted => {
                     shared.emit(HostEvent::PairingChanged);
-                    accept(shared)
+                    let name = auth::clean(&device.name, 64);
+                    let name = if name.is_empty() { "Unnamed device".to_string() } else { name };
+                    let token = remember.then(|| shared.state().trust.issue(device, peer));
+                    Ok(Authorized { token, remembered: remember, newly_paired: true, name })
                 }
-                Verdict::Rejected | Verdict::Closed => Err(Some(Refusal(DenyReason::ExpiredCode, None))),
-                Verdict::Locked(wait) => Err(Some(Refusal(DenyReason::Blocked, Some(wait)))),
+                Verdict::Rejected => Err(DenyReason::ExpiredCode),
             }
         }
-        AuthRequest::Pin { pin } => {
-            if !config.allow_pin {
-                return Err(Some(Refusal(DenyReason::Rejected, None)));
-            }
-            let verdict = shared.state().pairing.check_pin(&pin, peer, now);
-            match verdict {
-                Verdict::Accepted => {
-                    shared.emit(HostEvent::PairingChanged);
-                    accept(shared)
-                }
-                Verdict::Rejected => Err(Some(Refusal(DenyReason::WrongPin, None))),
-                Verdict::Closed => Err(Some(Refusal(DenyReason::PinClosed, None))),
-                Verdict::Locked(wait) => {
-                    shared.emit(HostEvent::PairingChanged);
-                    Err(Some(Refusal(DenyReason::Blocked, Some(wait))))
-                }
-            }
-        }
-        AuthRequest::Approve => {
-            if !config.allow_approval {
-                return Err(Some(Refusal(DenyReason::Rejected, None)));
-            }
-            let id = shared.next_id();
-            let (reply, decision) = oneshot::channel();
-            let request = ApprovalRequest {
-                id,
-                device_name: fallback_name(),
-                model: auth::clean(&device.model, 64),
-                address: peer.to_string(),
-            };
-            {
-                let mut state = shared.state();
-                if let Some(wait) = state.pairing.approval_locked(peer, now) {
-                    return Err(Some(Refusal(DenyReason::Blocked, Some(wait))));
-                }
-                // Counted like lockouts, so one IPv6 host can't fill every slot.
-                let key = auth::throttle_key(peer);
-                let waiting = |p: &PendingApproval| {
-                    p.request.address.parse::<IpAddr>().is_ok_and(|address| auth::throttle_key(address) == key)
-                };
-                if state.approvals.len() >= MAX_PENDING_APPROVALS || state.approvals.values().any(waiting) {
-                    return Err(Some(Refusal(DenyReason::Busy, None)));
-                }
-                state.approvals.insert(id, PendingApproval { request: request.clone(), reply });
-            }
-            shared.emit(HostEvent::ApprovalRequested { request });
-            // A request that is shown and then abandoned counts as unanswered,
-            // so connecting and leaving in a loop can't flood the Mac with prompts.
-            let declined = || shared.state().pairing.approval_declined(peer, Instant::now());
-            if !send(sink, &ServerMessage::Pending).await {
-                cancel_approval(shared, id);
-                declined();
-                return Err(None);
-            }
-            let waited = timeout(APPROVAL_TIMEOUT, async {
-                tokio::pin!(decision);
-                loop {
-                    tokio::select! {
-                        answer = &mut decision => return Some(answer.unwrap_or(false)),
-                        message = next_message(stream) => match message {
-                            Some(Ok(ClientMessage::Ping { id })) => {
-                                if !send(sink, &ServerMessage::Pong { id }).await { return None }
-                            }
-                            Some(_) => {}
-                            None => return None,
-                        }
-                    }
-                }
-            })
-            .await;
-            match waited {
-                Ok(Some(true)) => accept(shared),
-                Ok(Some(false)) => {
-                    declined();
-                    Err(Some(Refusal(DenyReason::Rejected, None)))
-                }
-                Ok(None) => {
-                    cancel_approval(shared, id);
-                    declined();
-                    Err(None)
-                }
-                Err(_) => {
-                    cancel_approval(shared, id);
-                    declined();
-                    Err(Some(Refusal(DenyReason::Rejected, None)))
-                }
-            }
-        }
-    }
-}
-
-fn cancel_approval(shared: &Shared, id: u64) {
-    if shared.state().approvals.remove(&id).is_some() {
-        shared.emit(HostEvent::ApprovalEnded { id });
     }
 }
 
 struct Connection {
     shared: Arc<Shared>,
     id: SessionId,
-    device_id: String,
-    remembered: bool,
-    jobs: mpsc::Sender<Job>,
-    voice_ops: mpsc::UnboundedSender<VoiceOp>,
-    voice_starts: Arc<AtomicUsize>,
-    /// Some(None) is a dictation started by a client without request IDs.
-    voice: Option<Option<u32>>,
     last_heard: Instant,
     in_flight: Arc<AtomicUsize>,
-    /// App lists asked for, and the newest one sent. Lists are made on
-    /// separate threads and can finish out of order.
-    apps_requested: u64,
-    apps_sent: Arc<Mutex<u64>>,
-    /// Resolves once the latest paste's ⌘V is queued.
-    paste_queued: Option<oneshot::Receiver<()>>,
+    /// The engine answers here, in order, once each queued text is typed.
+    typed_tx: std::sync::mpsc::Sender<()>,
+    typed_rx: std::sync::mpsc::Receiver<()>,
+    /// Sizes of the texts not yet typed, oldest first.
+    queued: VecDeque<usize>,
+    queued_bytes: usize,
 }
 
 /// Device IDs are compared byte for byte when a remembered device returns,
@@ -534,73 +305,63 @@ fn f32_at(data: &[u8], at: usize) -> Option<f64> {
     value.is_finite().then_some(value as f64)
 }
 
-impl Connection {
-    fn deck_result(&self, id: Option<u32>, ok: bool, message: Option<String>) -> ServerMessage {
-        match id {
-            Some(id) => ServerMessage::DeckSaved { id, ok, revision: self.shared.state().deck_revision, message },
-            None => notice(NoticeLevel::Error, "deck", message.as_deref().unwrap_or("The deck wasn't saved.")),
-        }
-    }
+fn too_long() -> ServerMessage {
+    notice(NoticeLevel::Warning, "tooLong", "That text is too long to send at once.")
+}
 
+impl Connection {
     fn input(&self, input: Input) {
         self.shared.engine(Command::Input { session: self.id, input });
     }
 
-    fn queue(&self, action: Action, id: Option<u32>) -> Option<ServerMessage> {
-        if let Err(err) = validate_action(&action, 0) {
-            return Some(ServerMessage::ActionResult { id, ok: false, message: Some(err.to_string()) });
+    /// Queue text for typing unless too much is still waiting. `bytes` is
+    /// what it costs against [`MAX_QUEUED_TEXT`].
+    fn queue_text(&mut self, bytes: usize, input: Input) -> Option<ServerMessage> {
+        while self.typed_rx.try_recv().is_ok() {
+            if let Some(done) = self.queued.pop_front() {
+                self.queued_bytes -= done;
+            }
         }
-        match self.jobs.try_send(Job { action, id }) {
-            Ok(()) => None,
-            Err(_) => Some(ServerMessage::ActionResult {
-                id,
-                ok: false,
-                message: Some("The Mac is still busy with earlier actions.".into()),
-            }),
+        if self.queued_bytes + bytes > MAX_QUEUED_TEXT {
+            return Some(notice(NoticeLevel::Warning, "busy", "Still typing the earlier text. Try again in a moment."));
         }
+        self.input(input);
+        // Answered once the text before it is typed (or dropped by a pause).
+        self.shared.engine(Command::Flush(self.typed_tx.clone()));
+        self.queued.push_back(bytes);
+        self.queued_bytes += bytes;
+        None
     }
 
-    /// Run work that may block on macOS. A device can only keep a few such
-    /// jobs in flight, so a flood of requests can't pile up threads.
-    fn blocking<F: FnOnce(&Shared) -> Option<ServerMessage> + Send + 'static>(&self, work: F) {
-        if !self.try_blocking(work) {
-            self.shared.send_to(
-                self.id,
-                notice(NoticeLevel::Warning, "busy", "The Mac is still busy. Try again in a moment."),
-            );
-        }
-    }
-
-    /// Like [`Self::blocking`], but returns false instead of answering when
-    /// too many jobs are in flight.
-    fn try_blocking<F: FnOnce(&Shared) -> Option<ServerMessage> + Send + 'static>(&self, work: F) -> bool {
+    /// Run work that may block on macOS (setting the volume). A device can
+    /// only keep a few such jobs in flight, so a flood of requests can't pile
+    /// up threads.
+    fn blocking<F: FnOnce(&Shared) + Send + 'static>(&self, work: F) {
         if self.in_flight.fetch_add(1, AtomicOrdering::SeqCst) >= MAX_IN_FLIGHT {
             self.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
-            return false;
+            return;
         }
-        let shared = self.shared.clone();
-        let id = self.id;
+        // Released even if the work panics.
         struct Done(Arc<AtomicUsize>);
         impl Drop for Done {
             fn drop(&mut self) {
                 self.0.fetch_sub(1, AtomicOrdering::SeqCst);
             }
         }
+        let shared = self.shared.clone();
         let done = Done(self.in_flight.clone());
         tokio::task::spawn_blocking(move || {
             let _done = done;
-            if let Some(reply) = work(&shared) {
-                shared.send_to(id, reply);
-            }
+            work(&shared);
         });
-        true
     }
 
     fn text(&mut self, text: &str) -> Option<ServerMessage> {
         let Ok(message) = serde_json::from_str::<ClientMessage>(text) else {
+            // Includes every removed feature: they no longer parse.
             self.shared.engine(Command::Alive(self.id));
-            tracing::debug!(session = self.id, "ignoring malformed message");
-            return unreadable_reply(text);
+            tracing::debug!(session = self.id, "ignoring unreadable message");
+            return None;
         };
         if self.shared.interrupts.paused()
             && let Some(reply) = paused_reply(&message)
@@ -638,198 +399,28 @@ impl Connection {
             }
             ClientMessage::Text { text, mode } => {
                 if text.len() > MAX_TEXT {
-                    return Some(notice(NoticeLevel::Warning, "tooLong", "That text is too long to send at once."));
+                    return Some(too_long());
                 }
-                match mode {
-                    TextMode::Unicode => self.input(Input::Text { text, mode: TypeMode::Unicode }),
-                    TextMode::Keystrokes => self.input(Input::Text { text, mode: TypeMode::Keystrokes }),
-                    TextMode::Paste => {
-                        let id = self.id;
-                        let (queued, wait) = oneshot::channel();
-                        self.paste_queued = Some(wait);
-                        self.blocking(move |shared| {
-                            actions::paste(shared, id, &text, queued)
-                                .err()
-                                .map(|m| notice(NoticeLevel::Error, "paste", &m))
-                        });
-                    }
-                }
-                None
+                let mode = match mode {
+                    TextMode::Unicode => TypeMode::Unicode,
+                    TextMode::Keystrokes => TypeMode::Keystrokes,
+                };
+                self.queue_text(text.len(), Input::Text { text, mode })
             }
             ClientMessage::Edit { delete, insert } => {
-                if insert.len() > MAX_TEXT {
-                    return Some(notice(NoticeLevel::Warning, "tooLong", "That text is too long to send at once."));
+                if insert.len() > MAX_TEXT || delete as usize > MAX_TEXT {
+                    return Some(too_long());
                 }
-                self.input(Input::Edit { delete, insert });
-                None
+                // Each backspace is a key press, so it counts like a byte.
+                self.queue_text(insert.len() + delete as usize, Input::Edit { delete, insert })
             }
-            ClientMessage::Action { action, id } => self.queue(action, id),
-            ClientMessage::AppAction { id, op } => self.queue(Action::App { id, op }, None),
             ClientMessage::Release => {
                 self.input(Input::ReleaseAll);
                 None
             }
-            ClientMessage::Apps => {
-                // Quitting an app announces two changes (another app comes to
-                // the front, then the app quits). If the first, slower list
-                // were sent last, the app that quit would come back.
-                self.apps_requested += 1;
-                let request = self.apps_requested;
-                let sent = self.apps_sent.clone();
-                let id = self.id;
-                self.blocking(move |shared| {
-                    let apps = shared.delegate.list_apps();
-                    let mut newest = sent.lock().unwrap_or_else(|p| p.into_inner());
-                    if *newest < request {
-                        *newest = request;
-                        shared.send_to(id, ServerMessage::Apps { apps });
-                    }
-                    None
-                });
-                None
-            }
-            ClientMessage::DeckSave { deck, id, revision } => {
-                if let Err(err) = deck.validate() {
-                    return Some(self.deck_result(id, false, Some(err.to_string())));
-                }
-                // Saving syncs to disk, so it runs off the network threads. The
-                // ticket, taken in arrival order, keeps an older save from
-                // landing after a newer one.
-                let ticket = deck_ticket(&self.shared);
-                let accepted = self.try_blocking(move |shared| {
-                    let result = save_deck_version(shared, deck, ticket, revision);
-                    match id {
-                        Some(id) => Some(ServerMessage::DeckSaved {
-                            id,
-                            ok: result.is_ok(),
-                            revision: result.as_ref().copied().unwrap_or_else(|_| shared.state().deck_revision),
-                            message: result.err().map(|e| e.to_string()),
-                        }),
-                        None => result.err().map(|err| notice(NoticeLevel::Error, "deck", &err.to_string())),
-                    }
-                });
-                // Reply even when no worker can be started, so the editor
-                // keeps its draft instead of waiting for a missing echo.
-                (!accepted).then(|| {
-                    self.deck_result(
-                        id,
-                        false,
-                        Some("The Mac is still busy, so the deck wasn’t changed. Try again in a moment.".into()),
-                    )
-                })
-            }
             ClientMessage::Volume { value, muted } => {
                 let value = value.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
-                self.blocking(move |shared| {
-                    shared.delegate.set_volume(value, muted);
-                    None
-                });
-                None
-            }
-            ClientMessage::ClipboardSet { text } => {
-                if text.len() > MAX_TEXT {
-                    return Some(notice(NoticeLevel::Warning, "tooLong", "That text is too long to send at once."));
-                }
-                self.blocking(move |shared| {
-                    shared.delegate.set_clipboard_text(text);
-                    None
-                });
-                None
-            }
-            ClientMessage::ClipboardGet => {
-                self.blocking(|shared| {
-                    let mut text = shared.delegate.clipboard_text().unwrap_or_default();
-                    // Limited by size like text sent the other way, so the
-                    // phone can always send it back.
-                    if text.len() > MAX_TEXT {
-                        let end = (0..=MAX_TEXT).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
-                        text.truncate(end);
-                    }
-                    Some(ServerMessage::Clipboard { text })
-                });
-                None
-            }
-            ClientMessage::VoiceStart { locale, id: request_id } => {
-                if !self.shared.config().voice_available {
-                    return Some(voice(
-                        request_id,
-                        VoiceState::Unavailable,
-                        Some("Speech recognition isn't available on this Mac."),
-                    ));
-                }
-                let locale = locale
-                    .filter(|l| l.len() <= 32 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
-                if self.voice_starts.fetch_add(1, AtomicOrdering::SeqCst) >= MAX_VOICE_STARTS {
-                    self.voice_starts.fetch_sub(1, AtomicOrdering::SeqCst);
-                    return Some(voice(
-                        request_id,
-                        VoiceState::Unavailable,
-                        Some("The Mac is still busy. Try again in a moment."),
-                    ));
-                }
-                let epoch = self.shared.voice_epoch.load(AtomicOrdering::SeqCst);
-                if self.voice_ops.send(VoiceOp::Start { locale, request_id, epoch }).is_err() {
-                    self.voice_starts.fetch_sub(1, AtomicOrdering::SeqCst);
-                    return None;
-                }
-                self.voice = Some(request_id);
-                None
-            }
-            ClientMessage::SettingsSave { settings, updated_at } => {
-                if !self.remembered {
-                    return None;
-                }
-                let device = self.device_id.clone();
-                self.blocking(move |shared| {
-                    let saved = SavedSettings { settings, updated_at };
-                    let mut store = shared.device_settings();
-                    // The device may have been removed on the Mac since it sent
-                    // these; saving them would bring its settings back.
-                    if !shared.state().trust.contains(&device) {
-                        return None;
-                    }
-                    store.set(&device, saved).err().map(|e| notice(NoticeLevel::Error, "settings", &e.to_string()))
-                });
-                None
-            }
-            // Only remembered devices keep settings on the Mac, so only they
-            // may see and copy other devices' settings.
-            ClientMessage::SettingsList if !self.remembered => {
-                Some(ServerMessage::SettingsList { devices: Vec::new() })
-            }
-            ClientMessage::SettingsCopy { .. } if !self.remembered => Some(notice(
-                NoticeLevel::Warning,
-                "settings",
-                "Pair with “Remember this device” turned on to copy settings from another device.",
-            )),
-            ClientMessage::SettingsList => {
-                let devices = self.shared.state().trust.devices();
-                let store = self.shared.device_settings();
-                let mut list: Vec<SettingsSource> = devices
-                    .into_iter()
-                    .filter(|d| d.id != self.device_id)
-                    .filter_map(|d| {
-                        let saved = store.get(&d.id)?;
-                        Some(SettingsSource {
-                            name: auth::visible_name(&d.name),
-                            model: d.model,
-                            updated_at: saved.updated_at,
-                            id: d.id,
-                        })
-                    })
-                    .collect();
-                list.sort_by_key(|d| std::cmp::Reverse(d.updated_at));
-                Some(ServerMessage::SettingsList { devices: list })
-            }
-            ClientMessage::SettingsCopy { from, id } => match self.shared.device_settings().get(&from) {
-                Some(saved) => Some(ServerMessage::Settings { saved: saved.clone(), id }),
-                None => Some(notice(NoticeLevel::Warning, "settings", "Those settings are no longer on this Mac.")),
-            },
-            ClientMessage::VoiceStop { cancel, id: request_id } => {
-                if self.voice.is_some() && (request_id.is_none() || self.voice == Some(request_id)) {
-                    self.voice = None;
-                    let _ = self.voice_ops.send(VoiceOp::Stop { cancel, request_id });
-                }
+                self.blocking(move |shared| shared.delegate.set_volume(value, muted));
                 None
             }
         }
@@ -847,17 +438,6 @@ impl Connection {
             (binary::GESTURE, 7) => GestureKind::from_wire(data[1])
                 .zip(f32_at(data, 3))
                 .map(|(kind, value)| Input::Gesture { kind, phase: data[2], value }),
-            (binary::AUDIO, len) if len > 1 && len % 2 == 1 => {
-                self.shared.engine(Command::Alive(self.id));
-                if self.voice.is_some() && !self.shared.interrupts.paused() && self.shared.config().voice_available {
-                    let voices = self.shared.voices();
-                    if !voices.active.contains_key(&self.id) {
-                        return;
-                    }
-                    self.shared.delegate.voice_audio(self.id, data[1..].to_vec());
-                }
-                None
-            }
             _ => None,
         };
         match input {
@@ -869,48 +449,12 @@ impl Connection {
 
 const PAUSED: &str = "Control is paused on the Mac.";
 
-/// A request the Mac can't read, say from a phone app cached from another
-/// version, still gets an answer where the phone waits for one: an action
-/// would otherwise count as done once the phone stops waiting, and a deck
-/// change would stay on screen without being saved.
-fn unreadable_reply(text: &str) -> Option<ServerMessage> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    match value.get("t")?.as_str()? {
-        "action" => Some(ServerMessage::ActionResult {
-            id: value.get("id").and_then(serde_json::Value::as_u64).and_then(|id| u32::try_from(id).ok()),
-            ok: false,
-            message: Some("The Mac couldn’t read that action. Reload CmdPalm on this device and try again.".into()),
-        }),
-        "deckSave" => Some(notice(
-            NoticeLevel::Error,
-            "deck",
-            "The Mac couldn’t read the changed deck, so it wasn’t saved. Reload CmdPalm on this device and try again.",
-        )),
-        _ => None,
-    }
-}
-
 /// While paused, everything that acts on the Mac is refused. `None` means the
 /// message is still allowed; `Some(reply)` means it was refused.
 fn paused_reply(message: &ClientMessage) -> Option<Option<ServerMessage>> {
     match message {
-        ClientMessage::Hello { .. }
-        | ClientMessage::Ping { .. }
-        | ClientMessage::Release
-        | ClientMessage::Apps
-        | ClientMessage::DeckSave { .. }
-        | ClientMessage::SettingsSave { .. }
-        | ClientMessage::SettingsList
-        | ClientMessage::SettingsCopy { .. }
-        | ClientMessage::VoiceStop { .. } => None,
-        ClientMessage::Action { id, .. } => {
-            Some(Some(ServerMessage::ActionResult { id: *id, ok: false, message: Some(PAUSED.into()) }))
-        }
-        ClientMessage::AppAction { .. }
-        | ClientMessage::Text { .. }
-        | ClientMessage::ClipboardSet { .. }
-        | ClientMessage::ClipboardGet => Some(Some(notice(NoticeLevel::Warning, "paused", PAUSED))),
-        ClientMessage::VoiceStart { id, .. } => Some(Some(voice(*id, VoiceState::Unavailable, Some(PAUSED)))),
+        ClientMessage::Hello { .. } | ClientMessage::Ping { .. } | ClientMessage::Release => None,
+        ClientMessage::Text { .. } => Some(Some(notice(NoticeLevel::Warning, "paused", PAUSED))),
         ClientMessage::Key { .. }
         | ClientMessage::Tap { .. }
         | ClientMessage::Button { .. }
@@ -922,8 +466,4 @@ fn paused_reply(message: &ClientMessage) -> Option<Option<ServerMessage>> {
 
 fn notice(level: NoticeLevel, code: &str, message: &str) -> ServerMessage {
     ServerMessage::Notice { level, code: code.into(), message: message.into() }
-}
-
-fn voice(id: Option<u32>, state: VoiceState, message: Option<&str>) -> ServerMessage {
-    ServerMessage::Voice { id, state, text: None, is_final: false, message: message.map(Into::into) }
 }

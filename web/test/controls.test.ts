@@ -11,7 +11,7 @@ beforeEach(async () => {
   vi.stubGlobal('fetch', () => Promise.reject(new Error('offline')))
   FakeSocket.all = []
   localStorage.clear()
-  localStorage.setItem('cmdpalm.token', 'saved')
+  localStorage.setItem('palmlite.token', 'saved')
   vi.resetModules()
   conn = await import('../src/lib/connection')
 })
@@ -75,12 +75,12 @@ describe('controls used without touch', () => {
 })
 
 describe('forgetting a Mac', () => {
-  it('drops its app list', () => {
-    const socket = connect()
-    socket.receive({ t: 'apps', apps: [{ id: 'a', name: 'A', running: false, active: false, hidden: false }] })
-    expect(conn.state.apps).toHaveLength(1)
+  it('drops its pairing and name', () => {
+    connect()
+    expect(localStorage.getItem('palmlite.hostName')).toBe('Mac')
     conn.disconnect(true)
-    expect(conn.state.apps).toEqual([])
-    expect(conn.state.appsLoaded).toBe(false)
+    expect(conn.state.status).toBe('idle')
+    expect(localStorage.getItem('palmlite.token')).toBeNull()
+    expect(localStorage.getItem('palmlite.hostName')).toBeNull()
   })
 })

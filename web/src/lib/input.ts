@@ -1,11 +1,13 @@
-// High-level input helpers shared by the trackpad, keyboards and deck.
+// High-level input helpers shared by the trackpad and keyboards.
 
-import { send, onMessage, pointer, labels, isOpen } from './connection'
+import { send, onMessage, pointer, labels, isOpen, notify } from './connection'
 import { haptic } from './haptics'
 import { Key, MODIFIER_CODES } from './keys'
 import { Modifiers } from './modifiers'
 import type { MediaKey, MouseButton, TextMode } from './protocol'
 import { settings } from './settings'
+import { SHORTCUTS, type Shortcut, type ShortcutPress } from './shortcuts'
+import { MAX_TEXT_BYTES, tooLong } from './text'
 
 export const modifiers = new Modifiers({
   keyDown: (code) => send({ t: 'key', code, down: true, repeat: false }),
@@ -146,11 +148,30 @@ export function pressMedia(key: MediaKey): () => void {
   return stop
 }
 
+/** Tell the person why text wasn't sent: the Mac refuses more than 4 KiB at once. */
+export function explainTooLong() {
+  notify('That text is too long to send at once. Send it in smaller parts.', 'warning', 'tooLong')
+}
+
+/** Send text as typed, without one-shot modifiers. Returns whether it went to the Mac. */
+export function sendText(text: string, mode: TextMode = settings.textMode): boolean {
+  if (!text) return true
+  if (tooLong(text)) {
+    explainTooLong()
+    return false
+  }
+  return send({ t: 'text', text, mode })
+}
+
 /** Returns whether the text went to the Mac. */
 export function typeText(text: string, mode: TextMode = settings.textMode): boolean {
   if (!text) return true
   // With a one-shot modifier waiting, a single character becomes a shortcut.
   if (modifiers.pending() && [...text].length === 1 && tapChar(text)) return true
+  if (tooLong(text)) {
+    explainTooLong()
+    return false
+  }
   modifiers.clearLatched()
   return send({ t: 'text', text, mode })
 }
@@ -158,7 +179,20 @@ export function typeText(text: string, mode: TextMode = settings.textMode): bool
 /** Returns whether the change went to the Mac. */
 export function edit(deleteCount: number, insert: string): boolean {
   if (deleteCount === 0 && !insert) return true
+  if (deleteCount > MAX_TEXT_BYTES || tooLong(insert)) {
+    explainTooLong()
+    return false
+  }
   return send({ t: 'edit', delete: deleteCount, insert })
+}
+
+/** Press a gesture or top-row shortcut. Returns whether it went to the Mac. */
+export function pressShortcut(name: Shortcut): boolean {
+  const press: ShortcutPress = SHORTCUTS[name]
+  if ('media' in press) return send({ t: 'media', key: press.media, op: 'click' })
+  if ('button' in press) return send({ t: 'button', button: press.button, op: 'click' })
+  const key = press.char ? labels.value.forChar(press.char) : undefined
+  return send({ t: 'tap', code: key?.code ?? press.code, mods: (key?.mods ?? 0) | press.mods })
 }
 
 export function releaseAll() {

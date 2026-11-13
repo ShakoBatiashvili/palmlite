@@ -1,16 +1,11 @@
 # Generate the Xcode project with `xcodegen` (scripts/build-app.sh does this).
 name: CmdPalm
 options:
-  bundleIdPrefix: app.cmdpalm
+  bundleIdPrefix: local.palmlite
   deploymentTarget:
     macOS: "15.0"
   createIntermediateGroups: true
   generateEmptyDirectories: true
-
-packages:
-  Sparkle:
-    url: https://github.com/sparkle-project/Sparkle
-    exactVersion: 2.10.1
 
 settings:
   base:
@@ -34,8 +29,6 @@ targets:
       - path: CmdPalm
       - path: Generated/cmdpalm_core.swift
         optional: true
-    dependencies:
-      - package: Sparkle
     preBuildScripts:
       - name: Build Rust core
         script: '"$SRCROOT/../scripts/build-core.sh"'
@@ -49,8 +42,8 @@ targets:
         basedOnDependencyAnalysis: false
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.cmdpalm.mac
-        PRODUCT_NAME: CmdPalm
+        PRODUCT_BUNDLE_IDENTIFIER: local.palmlite.mac
+        PRODUCT_NAME: PalmLite
         INFOPLIST_FILE: CmdPalm/Info.plist
         CODE_SIGN_ENTITLEMENTS: CmdPalm/CmdPalm.entitlements
         # AppIcon.icon supplies Liquid Glass and Xcode's older-macOS fallback.
@@ -65,10 +58,7 @@ targets:
           - -framework Carbon
           - -framework CoreGraphics
         OTHER_SWIFT_FLAGS: -Xcc -fmodule-map-file=$(SRCROOT)/Generated/cmdpalm_coreFFI.modulemap
-        LD_RUNPATH_SEARCH_PATHS: "@executable_path/../Frameworks"
         ENABLE_USER_SCRIPT_SANDBOXING: NO
-        CMDPALM_UPDATE_FEED: https://github.com/rahatsagor/CmdPalm/releases/latest/download/appcast.xml
-        CMDPALM_UPDATE_KEY: ""
 
   CmdPalmTests:
     type: bundle.unit-test
@@ -80,9 +70,9 @@ targets:
     settings:
       base:
         BUNDLE_LOADER: $(TEST_HOST)
-        TEST_HOST: $(BUILT_PRODUCTS_DIR)/CmdPalm.app/Contents/MacOS/CmdPalm
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/PalmLite.app/Contents/MacOS/PalmLite
         GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: app.cmdpalm.mac.tests
+        PRODUCT_BUNDLE_IDENTIFIER: local.palmlite.mac.tests
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/Generated
         OTHER_SWIFT_FLAGS: -Xcc -fmodule-map-file=$(SRCROOT)/Generated/cmdpalm_coreFFI.modulemap
 

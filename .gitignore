@@ -30,3 +30,4 @@ sparkle_private_key*
 .idea/
 .vscode/
 *.swp
+.tools/

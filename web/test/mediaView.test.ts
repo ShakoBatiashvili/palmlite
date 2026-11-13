@@ -10,7 +10,7 @@ beforeEach(async () => {
   vi.stubGlobal('WebSocket', FakeSocket)
   FakeSocket.all = []
   localStorage.clear()
-  localStorage.setItem('cmdpalm.token', 'saved')
+  localStorage.setItem('palmlite.token', 'saved')
   vi.resetModules()
   conn = await import('../src/lib/connection')
 })

@@ -21,7 +21,9 @@ enum DeviceText {
         return "Since \(date.formatted(.dateTime.month(.abbreviated).day()))"
     }
 
-    static let removeMessage = "It is disconnected and must pair again with a QR code, PIN or approval. Its phone settings kept on this Mac, such as custom keyboards and gestures, are deleted."
+    static let removeMessage = "It is disconnected and must scan a new pairing code to connect again."
+
+    static let expiryNote = "Phones you haven’t used for 30 days are forgotten automatically and must pair again."
 
     @MainActor
     static func confirmRemove(_ device: TrustedDevice, host: HostController) {
@@ -113,15 +115,7 @@ struct ConnectedDeviceLabel: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(device.name)
                     .lineLimit(1)
-                HStack(spacing: 4) {
-                    if device.secure {
-                        Image(systemName: "lock.fill")
-                            .imageScale(.small)
-                            .help("Encrypted connection")
-                            .accessibilityLabel("Encrypted")
-                    }
-                    Text(detail)
-                }
+                Text(detail)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -132,45 +126,5 @@ struct ConnectedDeviceLabel: View {
     private var detail: String {
         let since = DeviceText.connectedSince(Date(timeIntervalSince1970: TimeInterval(device.connectedAt)))
         return device.model.isEmpty ? since : "\(device.model) · \(since)"
-    }
-}
-
-struct ApprovalRow: View {
-    @Environment(HostController.self) private var host
-    let request: ApprovalRequest
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: DeviceSymbol.name(for: request.model))
-                    .symbolRenderingMode(.hierarchical)
-                    .font(.system(size: 17))
-                    .foregroundStyle(.tint)
-                    .frame(width: 20)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("“\(request.deviceName)” wants to connect")
-                        .font(.callout.weight(.semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            HStack(spacing: 8) {
-                Spacer()
-                Button("Don’t Allow") { host.respond(to: request, allow: false) }
-                Button("Allow") { host.respond(to: request, allow: true) }
-                    .buttonStyle(.borderedProminent)
-            }
-            .controlSize(.small)
-        }
-        .padding(12)
-        .cardBackground(tint: .accentColor)
-    }
-
-    private var detail: String {
-        let parts = [request.model, request.address].filter { !$0.isEmpty }
-        let source = parts.isEmpty ? "" : parts.joined(separator: " · ") + ". "
-        return source + "Only allow devices you recognize."
     }
 }

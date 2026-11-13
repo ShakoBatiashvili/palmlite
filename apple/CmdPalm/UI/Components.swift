@@ -6,15 +6,6 @@ extension View {
     func cardBackground(cornerRadius: CGFloat = 10, tint: Color? = nil) -> some View {
         modifier(CardBackground(cornerRadius: cornerRadius, tint: tint))
     }
-
-    @ViewBuilder
-    func glassButtonStyle() -> some View {
-        if #available(macOS 26.0, *) {
-            buttonStyle(.glass)
-        } else {
-            buttonStyle(.bordered)
-        }
-    }
 }
 
 private struct CardBackground: ViewModifier {

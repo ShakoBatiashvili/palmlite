@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
-    case general, phone, devices, deck, advanced, about
+    case general, phone, devices, advanced, about
 
     var id: Self { self }
 
@@ -10,7 +10,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .general: "General"
         case .phone: "Phone Setup"
         case .devices: "Devices"
-        case .deck: "Deck"
         case .advanced: "Advanced"
         case .about: "About"
         }
@@ -21,7 +20,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .general: "gearshape.fill"
         case .phone: "qrcode"
         case .devices: "iphone.gen3"
-        case .deck: "square.grid.3x2.fill"
         case .advanced: "wrench.and.screwdriver.fill"
         case .about: "info"
         }
@@ -32,7 +30,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .general: .gray
         case .phone: .blue
         case .devices: .green
-        case .deck: .orange
         case .advanced: .indigo
         case .about: .gray
         }
@@ -72,7 +69,6 @@ struct SettingsView: View {
                 case .general: GeneralPane()
                 case .phone: PhoneSetupPane()
                 case .devices: DevicesPane()
-                case .deck: DeckPane()
                 case .advanced: AdvancedPane()
                 case .about: AboutPane()
                 }

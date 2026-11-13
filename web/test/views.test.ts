@@ -18,7 +18,7 @@ beforeEach(async () => {
   vi.stubGlobal('fetch', () => Promise.reject(new Error('offline')))
   FakeSocket.all = []
   localStorage.clear()
-  localStorage.setItem('cmdpalm.token', 'saved')
+  localStorage.setItem('palmlite.token', 'saved')
   vi.resetModules()
   conn = await import('../src/lib/connection')
 })
@@ -45,47 +45,60 @@ describe('ConnectView', () => {
     view.unmount()
   })
 
-  it('cancels a request waiting for approval', async () => {
-    localStorage.clear()
+  async function connectView() {
     const { default: ConnectView } = await import('../src/views/ConnectView.vue')
-    const view = mount(ConnectView)
-    conn.connect({ method: 'approve' })
+    return mount(ConnectView)
+  }
+
+  it('points to the pairing QR code on the Mac, with no PIN to type', async () => {
+    localStorage.clear()
+    const view = await connectView()
+    expect(view.text()).toContain('pairing QR code is on the Mac')
+    expect(view.find('input[inputmode="numeric"]').exists()).toBe(false)
+    expect(view.findAll('button').some((b) => /approve/i.test(b.text()))).toBe(false)
+    view.unmount()
+  })
+
+  it('explains an expired or used pairing code', async () => {
+    localStorage.clear()
+    const view = await connectView()
+    conn.connect({ method: 'pair', code: 'abc' })
     lastSocket().open()
-    lastSocket().receive({ t: 'pending' })
+    lastSocket().receive({ t: 'denied', reason: 'expiredCode' })
     await nextTick()
-    await view.findAll('button').find((b) => b.text() === 'Cancel')!.trigger('click')
-    expect(conn.state.status).toBe('idle')
-    expect(view.find('form').exists()).toBe(true)
+    expect(view.find('[role="alert"]').text()).toBe('That pairing code expired or was already used. Scan the QR code on the Mac again.')
+    view.unmount()
+  })
+
+  it('offers to reload a page that doesn’t match the Mac', async () => {
+    const view = await connectView()
+    conn.connect()
+    lastSocket().open()
+    lastSocket().receive({ t: 'denied', reason: 'incompatible' })
+    await nextTick()
+    expect(view.find('[role="alert"]').text()).toContain('doesn’t match the PalmLite version on the Mac')
+    expect(view.findAll('button').some((b) => b.text() === 'Reload')).toBe(true)
+    view.unmount()
+  })
+
+  it('asks to pair again when the Mac no longer knows this device', async () => {
+    const view = await connectView()
+    conn.connect()
+    lastSocket().open()
+    lastSocket().receive({ t: 'denied', reason: 'unknown' })
+    await nextTick()
+    expect(view.find('[role="alert"]').text()).toContain('no longer paired')
+    expect(view.findAll('button').some((b) => b.text() === 'Reconnect')).toBe(false)
     view.unmount()
   })
 })
 
-describe('custom keyboard group order', () => {
-  it('persists reordered tabs locally and in the Mac backup while keeping the active keyboard', async () => {
-    const { settings } = await import('../src/lib/settings')
-    const { keyboards } = await import('../src/lib/customKeyboards')
-    const sync = await import('../src/lib/settingsSync')
-    sync.installSettingsSync()
-    const socket = connected()
-    settings.keyboard = 'custom'
-    const selected = keyboards.active
-    await nextTick()
-    vi.advanceTimersByTime(2_000)
-    socket.sent.length = 0
-    const before = keyboards.boards.map((board) => board.id)
+describe('KeyboardView', () => {
+  it('offers only the Mac keyboard and typing', async () => {
+    connected()
     const { default: KeyboardView } = await import('../src/views/KeyboardView.vue')
     const view = mount(KeyboardView, { attachTo: document.body })
-    await view.findAll('button').find((button) => button.text() === 'Edit')!.trigger('click')
-    await view.find(`[data-group-id="${selected}"]`).trigger('keydown', { key: 'ArrowRight', altKey: true })
-    await nextTick()
-    vi.advanceTimersByTime(2_000)
-    const expected = [before[1], before[0], ...before.slice(2)]
-    expect(keyboards.boards.map((board) => board.id)).toEqual(expected)
-    expect(keyboards.active).toBe(selected)
-    expect(JSON.parse(localStorage.getItem('cmdpalm.keyboards')!).boards.map((board: { id: string }) => board.id)).toEqual(expected)
-    const saved = socket.sent.filter((message) => message.t === 'settingsSave') as { settings: { keyboards: { id: string }[] } }[]
-    expect(saved).toHaveLength(1)
-    expect(saved[0]!.settings.keyboards.map((board) => board.id)).toEqual(expected)
+    expect(view.findAll('[role="radio"]').map((b) => b.text())).toEqual(['Mac', 'Type'])
     view.unmount()
   })
 })
@@ -123,6 +136,41 @@ describe('Composer live typing', () => {
     await type('x')
     expect(edits(second)).toEqual([{ t: 'edit', delete: 0, insert: 'x' }])
     view.unmount()
+  })
+
+  it('takes back an insert too long for the Mac, and keeps typing', async () => {
+    const socket = connected()
+    const { view, field, type } = await composer()
+    await type('ab')
+    await type(`ab${'x'.repeat(5000)}`)
+    expect((field.element as HTMLTextAreaElement).value).toBe('ab')
+    expect(conn.state.notices.at(-1)?.code).toBe('tooLong')
+    await type('abc')
+    expect(edits(socket)).toEqual([
+      { t: 'edit', delete: 0, insert: 'ab' },
+      { t: 'edit', delete: 0, insert: 'c' },
+    ])
+    view.unmount()
+  })
+
+  it('pastes the phone’s clipboard as characters, never with the Mac’s clipboard', async () => {
+    const readText = vi.fn(async () => 'from the phone')
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    Object.defineProperty(navigator, 'clipboard', { value: { readText }, configurable: true })
+    try {
+      const socket = connected()
+      const { view } = await composer()
+      await view.find('button[aria-label="Type the phone’s clipboard on the Mac"]').trigger('click')
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(readText).toHaveBeenCalledOnce()
+      expect(socket.sent.filter((m) => m.t === 'text')).toEqual([{ t: 'text', text: 'from the phone', mode: 'unicode' }])
+      expect(socket.sent.some((m) => String(m.t).startsWith('clipboard'))).toBe(false)
+      view.unmount()
+    } finally {
+      if (original) Object.defineProperty(navigator, 'clipboard', original)
+      else delete (navigator as { clipboard?: unknown }).clipboard
+    }
   })
 
   it('keeps the text when sending fails', async () => {

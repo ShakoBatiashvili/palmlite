@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { Globe } from '@lucide/vue'
+import {
+  CirclePlay, FastForward, Globe, LayoutGrid, Lightbulb, LightbulbOff, Rewind, Search, SkipBack, SkipForward, Sun, SunDim,
+  Volume1, Volume2, VolumeX, type LucideIcon,
+} from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { labels, runAction, state } from '@/lib/connection'
-import { MEDIA, SYSTEM } from '@/lib/actions'
+import { labels, state } from '@/lib/connection'
 import { keyHaptic } from '@/lib/haptics'
-import { keyDown, keyUp, modifiers, pressMedia } from '@/lib/input'
+import { keyDown, keyUp, modifiers, pressMedia, pressShortcut } from '@/lib/input'
 import { Key, keyboardRows, type KeySpec } from '@/lib/keys'
-import { Mod } from '@/lib/protocol'
+import { Mod, type MediaKey } from '@/lib/protocol'
 import { settings } from '@/lib/settings'
-import { symbol } from '@/lib/symbols'
+import type { Shortcut } from '@/lib/shortcuts'
 import { useTouchKeys } from '@/lib/touchKeys'
 import HapticSwitch from './HapticSwitch.vue'
 
@@ -80,12 +82,12 @@ const down = computed(() => new Set([...held.values()].map((h) => h.code)))
 const showMedia = computed(() => (settings.functionRow === 'media') !== ((modifiers.active & Mod.Fn) !== 0))
 
 function pressFn(spec: FnSpec, pointerId: number) {
-  if (showMedia.value && (spec.media || spec.system)) {
+  if (showMedia.value && (spec.media || spec.shortcut)) {
     modifiers.consume()
     if (spec.media) held.set(pointerId, { code: spec.code, release: pressMedia(spec.media) })
     else {
       held.set(pointerId, { code: spec.code, release: () => {} })
-      void runAction({ kind: 'system', name: spec.system! })
+      pressShortcut(spec.shortcut!)
     }
     return
   }
@@ -160,9 +162,16 @@ function modClass(spec: Extract<KeySpec, { kind: 'mod' }>) {
   }
 }
 
-function fnIcon(spec: FnSpec) {
-  if (spec.media) return symbol(MEDIA[spec.media].symbol)
-  if (spec.system) return symbol(SYSTEM[spec.system].symbol)
+const MEDIA_ICONS: Partial<Record<MediaKey, LucideIcon>> = {
+  brightnessDown: SunDim, brightnessUp: Sun, illuminationDown: LightbulbOff, illuminationUp: Lightbulb,
+  previous: SkipBack, playPause: CirclePlay, next: SkipForward, rewind: Rewind, fastForward: FastForward,
+  mute: VolumeX, volumeDown: Volume1, volumeUp: Volume2,
+}
+const SHORTCUT_ICONS: Partial<Record<Shortcut, LucideIcon>> = { missionControl: LayoutGrid, spotlight: Search }
+
+function fnIcon(spec: FnSpec): LucideIcon | null {
+  if (spec.media) return MEDIA_ICONS[spec.media] ?? null
+  if (spec.shortcut) return SHORTCUT_ICONS[spec.shortcut] ?? null
   return null
 }
 

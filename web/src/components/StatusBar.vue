@@ -29,7 +29,7 @@ const emit = defineEmits<{ settings: [] }>()
         v-else-if="!state.features.permission"
         type="button"
         class="flex items-center gap-1 rounded-full bg-bad/15 px-2.5 py-1 text-[12px] font-medium text-bad"
-        aria-label="CmdPalm needs Accessibility permission on the Mac"
+        aria-label="PalmLite needs Accessibility permission on the Mac"
         @click="explainPermission"
       >
         <ShieldAlert :size="13" /> Permission

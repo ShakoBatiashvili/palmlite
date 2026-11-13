@@ -1,14 +1,16 @@
-// Mirrors core/src/protocol.rs and core/src/deck.rs. See docs/PROTOCOL.md.
+// Mirrors core/src/protocol.rs. See docs/PROTOCOL.md.
+//
+// PalmLite: only trackpad, keyboard and media control exist on the wire.
 
-export const PROTOCOL_VERSION = 1
+export const PROTOCOL_VERSION = 2
 
+/** Binary frame types (little-endian). */
 export const Op = {
   Move: 0x01,
   Scroll: 0x02,
   Fling: 0x03,
   Touch: 0x04,
   Gesture: 0x05,
-  Audio: 0x10,
 } as const
 
 /** Trackpad gestures apps handle themselves, sent with `Op.Gesture`. */
@@ -59,87 +61,9 @@ export type MediaKey =
   | 'illuminationUp'
   | 'illuminationDown'
   | 'illuminationToggle'
-export type AppOp = 'open' | 'toggle' | 'hide' | 'quit'
 
-export const SYSTEM_ACTIONS = [
-  'missionControl',
-  'appExpose',
-  'showDesktop',
-  'launchpad',
-  'spotlight',
-  'lookUp',
-  'spaceLeft',
-  'spaceRight',
-  'appSwitcher',
-  'lockScreen',
-  'sleepDisplay',
-  'sleep',
-  'screenshot',
-  'screenshotArea',
-  'screenshotTool',
-  'forceQuit',
-  'emojiPicker',
-  'closeWindow',
-  'quitApp',
-  'minimize',
-  'hideApp',
-  'fullscreen',
-  'undo',
-  'redo',
-  'copy',
-  'cut',
-  'paste',
-  'selectAll',
-  'find',
-  'newTab',
-  'closeTab',
-  'nextTab',
-  'previousTab',
-  'back',
-  'forward',
-  'reload',
-  'zoomIn',
-  'zoomOut',
-  'actualSize',
-] as const
-export type SystemAction = (typeof SYSTEM_ACTIONS)[number]
-
-export type Action =
-  | { kind: 'keys'; code: number; mods: number; char?: string }
-  | { kind: 'text'; text: string; enter?: boolean }
-  | { kind: 'media'; key: MediaKey }
-  | { kind: 'app'; id: string; op?: AppOp }
-  | { kind: 'url'; url: string }
-  | { kind: 'system'; name: SystemAction }
-  | { kind: 'shortcut'; name: string }
-  | { kind: 'shell'; command: string }
-  | { kind: 'mouse'; button: MouseButton; clicks?: number }
-  | { kind: 'delay'; ms: number }
-  | { kind: 'sequence'; steps: Action[] }
-
-export type TileIcon = { kind: 'app'; id: string } | { kind: 'symbol'; name: string } | { kind: 'emoji'; text: string }
-
-export interface Tile {
-  id: string
-  label: string
-  icon?: TileIcon
-  color?: string
-  action: Action
-}
-
-export interface DeckPage {
-  id: string
-  name: string
-  columns: number
-  tiles: Tile[]
-}
-
-export interface Deck {
-  version: 1
-  pages: DeckPage[]
-}
-
-export type TextMode = 'unicode' | 'keystrokes' | 'paste'
+/** `unicode`: text events, independent of the Mac's layout. `keystrokes`: real key presses. */
+export type TextMode = 'unicode' | 'keystrokes'
 
 export interface DeviceInfo {
   id: string
@@ -147,52 +71,33 @@ export interface DeviceInfo {
   model: string
 }
 
-/** A device's own settings as kept on the Mac. `updatedAt` is ms since 1970. */
-export interface SavedSettings {
-  settings: Record<string, unknown>
-  updatedAt: number
-}
-
-/** Another paired device whose settings can be copied. */
-export interface SettingsSource {
-  id: string
-  name: string
-  model: string
-  updatedAt: number
-}
-
 export type AuthRequest =
+  /** Reconnect with the token issued at pairing. */
   | { method: 'token'; token: string }
+  /** The one-time code from the pairing QR code. */
   | { method: 'pair'; code: string }
-  | { method: 'pin'; pin: string }
-  | { method: 'approve' }
 
 export type ClientMessage =
   | { t: 'hello'; v: number; device: DeviceInfo; auth: AuthRequest; remember: boolean }
   | { t: 'ping'; id: number }
+  /** Modifiers in `mods` are held only for this key. */
   | { t: 'key'; code: number; down: boolean; mods?: number; repeat?: boolean }
   | { t: 'tap'; code: number; mods?: number }
   | { t: 'button'; button: MouseButton; op: PressOp; mods?: number }
   | { t: 'media'; key: MediaKey; op: PressOp }
   | { t: 'text'; text: string; mode?: TextMode }
+  /** Live typing: delete `delete` characters before the caret, then type `insert`. */
   | { t: 'edit'; delete: number; insert: string }
-  | { t: 'action'; action: Action; id?: number }
   | { t: 'release' }
-  | { t: 'apps' }
-  | { t: 'appAction'; id: string; op: AppOp }
-  | { t: 'deckSave'; deck: Deck; id?: number; revision?: number }
   | { t: 'volume'; value?: number; muted?: boolean }
-  | { t: 'clipboardSet'; text: string }
-  | { t: 'clipboardGet' }
-  | { t: 'voiceStart'; locale?: string; id?: number }
-  | { t: 'voiceStop'; cancel?: boolean; id?: number }
-  | ({ t: 'settingsSave' } & SavedSettings)
-  | { t: 'settingsList' }
-  | { t: 'settingsCopy'; from: string; id?: number }
+
+export interface HostInfo {
+  name: string
+  version: string
+  os: string
+}
 
 export interface Features {
-  voice: boolean
-  shell: boolean
   secure: boolean
   permission: boolean
 }
@@ -214,60 +119,43 @@ export interface KeyboardLayout {
   keys: KeyCap[]
 }
 
-export interface AppEntry {
-  id: string
-  name: string
-  running: boolean
-  active: boolean
-  hidden: boolean
-}
-
 export interface VolumeState {
   value: number
   muted: boolean
 }
 
-export type DenyReason = 'unknown' | 'wrongPin' | 'expiredCode' | 'rejected' | 'blocked' | 'busy' | 'incompatible' | 'pinClosed'
-export type VoiceState = 'listening' | 'stopped' | 'unavailable' | 'error'
+/**
+ * `unknown`: the token is unknown, expired or revoked; pair again.
+ * `expiredCode`: the QR code expired or was already used.
+ * `incompatible`: this page and the Mac speak different protocol versions.
+ */
+export type DenyReason = 'unknown' | 'expiredCode' | 'incompatible'
+
+export type NoticeLevel = 'info' | 'warning' | 'error'
 
 export type ServerMessage =
   | {
       t: 'welcome'
       v: number
-      host: { name: string; version: string; os: string }
-      sessionKey: string
+      host: HostInfo
       token?: string
       features: Features
-      deck: Deck
-      deckRevision?: number
       layout?: KeyboardLayout
       volume?: VolumeState
       paused: boolean
-      /** Missing from Macs that don't report Caps Lock. */
-      capsLock?: boolean
-      /** This device's settings saved on the Mac earlier, if any. */
-      settings?: SavedSettings
+      capsLock: boolean
     }
-  | { t: 'pending' }
-  | { t: 'denied'; reason: DenyReason; retryAfter?: number }
+  | { t: 'denied'; reason: DenyReason }
   | { t: 'pong'; id: number }
-  | { t: 'apps'; apps: AppEntry[] }
-  | { t: 'appsChanged' }
-  | { t: 'deck'; deck: Deck; revision?: number }
-  | { t: 'deckSaved'; id: number; ok: boolean; revision: number; message?: string }
   | { t: 'layout'; layout: KeyboardLayout }
   | ({ t: 'volume' } & VolumeState)
+  /** The current output device has no software volume (e.g. HDMI). */
   | { t: 'volumeUnavailable' }
   | { t: 'paused'; paused: boolean }
   | { t: 'capsLock'; on: boolean }
   | { t: 'features'; features: Features }
-  | { t: 'notice'; level: 'info' | 'warning' | 'error'; code: string; message: string }
-  | { t: 'clipboard'; text: string }
-  | { t: 'voice'; id?: number; state: VoiceState; text?: string; final: boolean; message?: string }
-  | { t: 'actionResult'; id?: number; ok: boolean; message?: string }
-  | { t: 'settingsList'; devices: SettingsSource[] }
-  | ({ t: 'settings'; id?: number } & SavedSettings)
-  /** `reconnect`: the Mac stopped or restarted its server, so retry with the token. */
+  | { t: 'notice'; level: NoticeLevel; code: string; message: string }
+  /** `reconnect`: the Mac only stopped or restarted its server, so retry with the token. */
   | { t: 'bye'; reason: string; reconnect?: boolean }
 
 export function encodeMove(dx: number, dy: number): ArrayBuffer {
@@ -310,11 +198,4 @@ export function encodeGesture(kind: GestureKind, phase: number, value: number): 
 
 export function encodeTouch(): ArrayBuffer {
   return new Uint8Array([Op.Touch]).buffer
-}
-
-export function encodeAudio(pcm: Int16Array): ArrayBuffer {
-  const out = new Uint8Array(1 + pcm.byteLength)
-  out[0] = Op.Audio
-  out.set(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), 1)
-  return out.buffer
 }

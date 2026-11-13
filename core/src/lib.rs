@@ -1,20 +1,17 @@
-//! CmdPalm host core.
+//! PalmLite host core (a hardened subset of CmdPalm).
 //!
 //! The Mac app embeds this crate as a static library. It runs the local web
 //! server the phone connects to, handles pairing, and turns client messages
-//! into macOS input events. Everything that needs AppKit (apps, icons, volume,
-//! speech, clipboard) is delegated back to Swift through [`api::HostDelegate`].
+//! into macOS input events: trackpad, keyboard and media keys, nothing else.
+//! Setting the volume is delegated back to Swift through [`api::HostDelegate`].
 
 uniffi::setup_scaffolding!();
 
-mod actions;
 pub mod api;
 pub mod auth;
-pub mod deck;
 pub mod host;
 pub mod input;
 pub mod keycodes;
-mod prefs;
 pub mod protocol;
 mod server;
 mod session;

@@ -2,40 +2,20 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 
-use crate::api::{
-    ApprovalRequest, ConnectedDevice, HostConfig, HostDelegate, HostError, HostEvent, LinkHost, PairingInfo,
-    VoiceUpdate,
-};
+use crate::api::{ConnectedDevice, HostConfig, HostDelegate, HostError, HostEvent, LinkHost, PairingInfo};
 use crate::auth::{self, Pairing, TrustStore, TrustedDevice};
-use crate::deck::Deck;
 use crate::input::{Command, InputEngine, Interrupts, LayoutMap, Notice, SessionId, Tuning};
-use crate::prefs::DeviceSettings;
 use crate::protocol::{Features, KeyboardLayout, NoticeLevel, ServerMessage, VolumeState};
-use crate::{server, store, tls};
+use crate::{server, tls};
 
-/// The saved deck, if it can be used. One that parses but isn't valid, say
-/// from a newer version, is kept aside so the next save can't overwrite it.
-fn load_deck(path: &Path) -> Option<Deck> {
-    let deck = store::load::<Deck>(path)?;
-    match deck.validate() {
-        Ok(()) => Some(deck),
-        Err(err) => {
-            tracing::error!(%err, "ignoring a saved deck that isn't valid");
-            store::quarantine(path);
-            None
-        }
-    }
-}
-
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum Outgoing {
     Message(ServerMessage),
     Close { reason: String, reconnect: bool },
@@ -45,36 +25,17 @@ pub(crate) const STOPPED_SHARING: &str = "The Mac stopped sharing.";
 
 pub(crate) struct LiveSession {
     pub info: ConnectedDevice,
-    /// Authorizes HTTP requests (app icons) made on behalf of this session.
-    pub key: String,
     pub tx: mpsc::UnboundedSender<Outgoing>,
-}
-
-pub(crate) struct PendingApproval {
-    pub request: ApprovalRequest,
-    pub reply: oneshot::Sender<bool>,
 }
 
 pub(crate) struct State {
     pub trust: TrustStore,
     pub pairing: Pairing,
-    pub deck: Deck,
-    pub deck_revision: u64,
     pub layout: Option<KeyboardLayout>,
     pub volume: Option<VolumeState>,
     pub paused: bool,
     pub caps_lock: bool,
     pub sessions: HashMap<SessionId, LiveSession>,
-    pub approvals: HashMap<u64, PendingApproval>,
-}
-
-pub(crate) type IconCache = HashMap<(String, u32), Arc<Vec<u8>>>;
-
-/// Voice operations share this lock so revocation cannot race a queued start.
-#[derive(Default)]
-pub(crate) struct Voices {
-    pub active: HashMap<SessionId, Option<u32>>,
-    pub accepted: HashMap<SessionId, Vec<Option<u32>>>,
 }
 
 pub(crate) struct Shared {
@@ -82,25 +43,14 @@ pub(crate) struct Shared {
     pub delegate: Arc<dyn HostDelegate>,
     pub engine: Mutex<Sender<Command>>,
     pub interrupts: Arc<Interrupts>,
-    /// Serializes clipboard swaps so overlapping pastes can't lose the
-    /// clipboard the user had before.
-    pub paste_lock: Mutex<()>,
-    /// Keeps the saved deck file and the in-memory deck in step, and holds
-    /// the ticket of the deck saved last.
-    pub deck_lock: Mutex<u64>,
-    pub deck_tickets: AtomicU64,
     /// The trusted-device file revision written last; see [`Shared::save_trust`].
     trust_written: Mutex<u64>,
     /// Open connections per address; see `server::ConnectionSlot`.
     pub connections: Mutex<HashMap<IpAddr, usize>>,
-    pub settings: Mutex<DeviceSettings>,
-    pub voices: Mutex<Voices>,
-    pub voice_epoch: AtomicU64,
     state: Mutex<State>,
     pub tls: RwLock<Option<Arc<tls::Identity>>>,
     pub port: AtomicU16,
     next_id: AtomicU64,
-    pub icons: Mutex<IconCache>,
     pub permission: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -113,42 +63,25 @@ impl Shared {
     ) -> Self {
         let dir = data_dir(&config);
         let trust = TrustStore::load(dir.as_ref().map(|d| d.join("devices.json")));
-        let mut settings = DeviceSettings::load(dir.as_ref().map(|d| d.join("settings")));
-        // A device list that couldn't be read must not take every device's
-        // settings with it.
-        if trust.intact() {
-            settings.retain(&trust.devices().into_iter().map(|d| d.id).collect::<Vec<_>>());
-        }
-        let deck = dir.as_ref().and_then(|d| load_deck(&d.join("deck.json"))).unwrap_or_default();
         Self {
             config: RwLock::new(config),
             delegate,
             engine: Mutex::new(engine.sender()),
             interrupts: engine.interrupts(),
-            paste_lock: Mutex::new(()),
-            deck_lock: Mutex::new(0),
-            deck_tickets: AtomicU64::new(0),
             trust_written: Mutex::new(0),
             connections: Mutex::new(HashMap::new()),
-            settings: Mutex::new(settings),
-            voices: Mutex::new(Voices::default()),
-            voice_epoch: AtomicU64::new(0),
             state: Mutex::new(State {
                 trust,
                 pairing: Pairing::new(Instant::now()),
-                deck,
-                deck_revision: 0,
                 layout: None,
                 volume: None,
                 paused: false,
                 caps_lock: false,
                 sessions: HashMap::new(),
-                approvals: HashMap::new(),
             }),
             tls: RwLock::new(None),
             port: AtomicU16::new(0),
             next_id: AtomicU64::new(1),
-            icons: Mutex::new(HashMap::new()),
             permission,
         }
     }
@@ -167,22 +100,6 @@ impl Shared {
 
     pub fn engine(&self, command: Command) {
         let _ = self.engine.lock().unwrap_or_else(|p| p.into_inner()).send(command);
-    }
-
-    /// Wait until the engine has processed everything queued so far.
-    pub fn flush_engine(&self) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.engine(Command::Flush(tx));
-        let _ = rx.recv_timeout(Duration::from_secs(5));
-    }
-
-    /// Like [`Shared::flush_engine`], but with no time limit, for work that
-    /// must not happen before queued input is posted. The engine answers in
-    /// order, and returns at once if it has shut down.
-    pub fn finish_engine(&self) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.engine(Command::Flush(tx));
-        let _ = rx.recv();
     }
 
     /// Call the delegate. Never call this while holding the state lock.
@@ -210,7 +127,7 @@ impl Shared {
             let revision = save.revision();
             if !save.write(&self.trust_written) {
                 // Housekeeping tries again, so a device paired while the disk
-                // was full isn't forgotten when CmdPalm next opens.
+                // was full isn't forgotten when PalmLite next opens.
                 self.state().trust.save_failed(revision);
             }
         }
@@ -220,53 +137,24 @@ impl Shared {
         self.state().trust.unsaved()
     }
 
-    pub fn device_settings(&self) -> MutexGuard<'_, DeviceSettings> {
-        self.settings.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    pub fn voices(&self) -> MutexGuard<'_, Voices> {
-        self.voices.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    pub fn cancel_voices(&self) {
-        let mut voices = self.voices();
-        self.voice_epoch.fetch_add(1, Ordering::SeqCst);
-        voices.accepted.clear();
-        for (id, request_id) in voices.active.drain() {
-            self.delegate.voice_stop(id, true);
-            // Older open clients react to voice replies, but do not yet
-            // release their microphone on a paused/features message.
-            self.send_to(
-                id,
-                ServerMessage::Voice {
-                    id: request_id,
-                    state: crate::protocol::VoiceState::Unavailable,
-                    text: None,
-                    is_final: false,
-                    message: Some("Dictation was stopped on the Mac.".into()),
-                },
-            );
+    /// Forget devices that haven't connected for too long. Returns whether
+    /// any were removed.
+    pub fn prune_trust(&self) -> bool {
+        let removed = self.state().trust.prune_expired(auth::unix_now());
+        if removed {
+            self.save_trust();
+            self.emit(HostEvent::DevicesChanged);
         }
+        removed
     }
 
-    /// Whether work started for `session` should stop: input is paused or the
-    /// device has disconnected.
-    pub fn should_stop(&self, session: SessionId) -> bool {
-        self.interrupts.should_stop(session) || !self.state().sessions.contains_key(&session)
-    }
-
-    pub fn features(&self, secure: bool) -> Features {
-        let config = self.config();
-        Features { voice: config.voice_available, shell: config.allow_shell, secure, permission: (self.permission)() }
+    pub fn features(&self) -> Features {
+        // The control channel only exists over TLS.
+        Features { secure: true, permission: (self.permission)() }
     }
 
     pub fn data_dir(&self) -> Option<PathBuf> {
         data_dir(&self.config())
-    }
-
-    pub fn session_key_valid(&self, key: &str) -> bool {
-        !key.is_empty()
-            && self.state().sessions.values().any(|s| auth::constant_time_eq(s.key.as_bytes(), key.as_bytes()))
     }
 
     fn notice(&self, notice: Notice) {
@@ -282,7 +170,7 @@ impl Shared {
                 "A password field on the Mac is blocking typed input. Click outside it or type on the Mac.",
             ),
             Notice::NoPermission(session) => {
-                (session, "permission", "CmdPalm needs Accessibility permission on the Mac to control it.")
+                (session, "permission", "PalmLite needs Accessibility permission on the Mac to control it.")
             }
         };
         self.send_to(
@@ -302,88 +190,125 @@ fn data_dir(config: &HostConfig) -> Option<PathBuf> {
 /// Interfaces that VPNs and mesh networks create on macOS: WireGuard and
 /// most VPN apps use `utun`, ZeroTier uses `feth`.
 const VPN_INTERFACES: [&str; 8] = ["utun", "ipsec", "ppp", "tun", "tap", "wg", "zt", "feth"];
+/// Apple's peer-to-peer links (AirDrop, Sidecar). Devices there aren't on
+/// the Mac's network, only nearby.
+const PEER_TO_PEER_INTERFACES: [&str; 2] = ["awdl", "llw"];
 
-/// Addresses a phone might reach, Wi-Fi and Ethernet first, each marked
-/// with whether it belongs to a VPN.
-fn network_addresses() -> Vec<(IpAddr, bool)> {
+fn is_vpn(name: &str) -> bool {
+    VPN_INTERFACES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+fn is_peer_to_peer(name: &str) -> bool {
+    PEER_TO_PEER_INTERFACES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// IPv4 addresses a phone might reach, Wi-Fi and Ethernet first.
+pub fn lan_addresses() -> Vec<IpAddr> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
-    let mut found: Vec<(u8, IpAddr, bool)> = interfaces
+    let mut found: Vec<(u8, IpAddr)> = interfaces
         .into_iter()
-        .filter(|iface| !iface.is_loopback())
+        .filter(|iface| !iface.is_loopback() && !is_vpn(&iface.name) && !is_peer_to_peer(&iface.name))
         .filter_map(|iface| {
             let IpAddr::V4(v4) = iface.ip() else { return None };
             if v4.is_link_local() || v4.is_unspecified() {
                 return None;
             }
-            let name = iface.name.as_str();
-            let vpn = VPN_INTERFACES.iter().any(|prefix| name.starts_with(prefix));
-            let rank = if name.starts_with("en") {
-                0
-            } else if vpn || name.starts_with("bridge") || name.starts_with("awdl") || name.starts_with("llw") {
-                // VPNs, Internet Sharing and AirDrop interfaces are rarely what
-                // a phone on the same Wi-Fi can reach.
-                2
-            } else {
-                1
-            };
-            Some((rank, IpAddr::V4(v4), vpn))
+            let rank = if iface.name.starts_with("en") { 0 } else { 1 };
+            Some((rank, IpAddr::V4(v4)))
         })
         .collect();
     found.sort();
-    found.dedup_by_key(|(_, ip, _)| *ip);
-    found.into_iter().map(|(_, ip, vpn)| (ip, vpn)).collect()
+    found.dedup_by_key(|(_, ip)| *ip);
+    found.into_iter().map(|(_, ip)| ip).collect()
 }
 
-/// LAN addresses a phone can reach, Wi-Fi and Ethernet first.
-pub fn lan_addresses() -> Vec<IpAddr> {
-    network_addresses().into_iter().map(|(ip, _)| ip).collect()
+/// A network the Mac is directly attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Network {
+    pub addr: IpAddr,
+    pub prefix: u8,
 }
 
-/// Plain and encrypted base URLs for an address typed by hand. A bare host
-/// gets CmdPalm's port; a URL is used as given, so a reverse proxy on the
-/// default HTTPS port works. `None` if it isn't usable.
-pub(crate) fn custom_link(address: &str, port: u16) -> Option<(String, String)> {
-    let address = address.trim();
-    let (scheme, authority) = match address.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest.trim_end_matches('/')),
-        None => (None, address.trim_end_matches('/')),
+/// The subnets of the Mac's own Wi-Fi and Ethernet interfaces. VPN and
+/// peer-to-peer interfaces are left out on purpose.
+pub(crate) fn local_networks() -> Vec<Network> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
     };
-    let (plain, authority) = match scheme.as_deref() {
-        Some("https") => ("https", authority.to_string()),
-        Some("http") => ("http", authority.to_string()),
-        Some(_) => return None,
-        None if authority.starts_with('[') => {
-            let (_, after) = authority.split_once(']')?;
-            ("http", if after.is_empty() { format!("{authority}:{port}") } else { authority.to_string() })
-        }
-        None if authority.matches(':').count() > 1 => ("http", format!("[{authority}]:{port}")),
-        None if authority.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) => {
-            ("http", authority.to_string())
-        }
-        None => ("http", format!("{authority}:{port}")),
-    };
-    let name = server::host_name(&authority);
-    let valid = match name.strip_prefix('[') {
-        Some(rest) => rest.strip_suffix(']').is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok()),
-        None => {
-            !name.is_empty()
-                && name
-                    .split('.')
-                    .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-        }
-    };
-    valid.then(|| (format!("{plain}://{authority}"), format!("https://{authority}")))
+    interfaces
+        .into_iter()
+        .filter(|iface| !iface.is_loopback() && !is_vpn(&iface.name) && !is_peer_to_peer(&iface.name))
+        .map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(v4) => Network { addr: IpAddr::V4(v4.ip), prefix: v4.prefixlen },
+            if_addrs::IfAddr::V6(v6) => Network { addr: IpAddr::V6(v6.ip), prefix: v6.prefixlen },
+        })
+        .collect()
 }
 
-/// The host name of a custom pairing address, which the server accepts in
-/// addition to the names in [`server::local_host`].
-pub(crate) fn custom_host_name(config: &HostConfig) -> Option<String> {
-    let LinkHost::Custom { address } = &config.link_host else { return None };
-    let (base, _) = custom_link(address, config.port)?;
-    let (_, authority) = base.split_once("://")?;
-    Some(server::host_name(authority))
+fn same_subnet(a: IpAddr, b: IpAddr, prefix: u8) -> bool {
+    match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) if (8..=32).contains(&prefix) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            u32::from(a) & mask == u32::from(b) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) if (32..=128).contains(&prefix) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            a.to_bits() & mask == b.to_bits() & mask
+        }
+        // Absurdly wide netmasks would let in the whole internet.
+        _ => false,
+    }
+}
+
+/// Only devices on the same Wi-Fi or Ethernet subnet as the Mac (or the Mac
+/// itself) may connect. Anything routed in from elsewhere (a VPN, a port
+/// forward that keeps the sender's address) is refused before a byte is read.
+///
+/// IPv6 is refused outright (the server only listens on IPv4 anyway): link-
+/// local addresses look the same whether they arrive over Wi-Fi, AirDrop's
+/// `awdl0` or a VPN's `utun`, and the certificate can't name IPv6 addresses.
+pub(crate) fn peer_allowed(peer: IpAddr, networks: &[Network]) -> bool {
+    let peer = peer.to_canonical();
+    if peer.is_loopback() {
+        return true;
+    }
+    if !peer.is_ipv4() || peer.is_unspecified() || peer.is_multicast() {
+        return false;
+    }
+    networks.iter().any(|net| same_subnet(peer, net.addr.to_canonical(), net.prefix))
+}
+
+/// Identifies the network the Mac is on: each IPv4 address with its subnet,
+/// and each routable IPv6 prefix. IPv6 interface identifiers are left out, so
+/// rotating privacy addresses don't count as a change, but a network with the
+/// same IPv4 setup and a different IPv6 prefix does.
+pub(crate) fn network_fingerprint_of(networks: &[Network]) -> Vec<String> {
+    let mut parts: Vec<String> = networks
+        .iter()
+        .filter_map(|net| match net.addr {
+            IpAddr::V4(v4) => Some(format!("{v4}/{}", net.prefix)),
+            IpAddr::V6(v6) => {
+                let link_local = v6.segments()[0] & 0xffc0 == 0xfe80;
+                if link_local || v6.is_loopback() || !(1..=128).contains(&net.prefix) {
+                    return None;
+                }
+                let mask = u128::MAX.checked_shl(128 - u32::from(net.prefix)).unwrap_or(0);
+                Some(format!("{}/{}", std::net::Ipv6Addr::from(v6.to_bits() & mask), net.prefix))
+            }
+        })
+        .collect();
+    parts.sort();
+    parts.dedup();
+    parts
+}
+
+/// The current [`network_fingerprint_of`] the Mac's Wi-Fi and Ethernet
+/// networks. The app turns phone control off when it changes.
+#[uniffi::export]
+pub fn network_fingerprint() -> Vec<String> {
+    network_fingerprint_of(&local_networks())
 }
 
 struct Running {
@@ -391,7 +316,7 @@ struct Running {
     shutdown: watch::Sender<bool>,
 }
 
-/// The CmdPalm host: owns the input engine and the local server.
+/// The PalmLite host: owns the input engine and the local server.
 #[derive(uniffi::Object)]
 pub struct CoreHost {
     shared: Arc<Shared>,
@@ -483,7 +408,7 @@ impl CoreHost {
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("cmdpalm-net")
+            .thread_name("palmlite-net")
             .enable_all()
             .build()
             .map_err(|e| {
@@ -500,6 +425,9 @@ impl CoreHost {
         })?;
         *running = Some(Running { runtime, shutdown });
         drop(running);
+        // A code shown before phone control was last turned off (or before
+        // the Mac slept, which stops its clock) must never work again.
+        self.shared.state().pairing.rotate(Instant::now());
         self.shared.emit(HostEvent::Started { port, preferred_port_taken: taken });
         Ok(port)
     }
@@ -510,24 +438,14 @@ impl CoreHost {
         };
         self.close_sessions(STOPPED_SHARING, true);
         let _ = running.shutdown.send(true);
-        self.shared.cancel_voices();
         // Give sessions a moment to send their goodbye frames.
         std::thread::sleep(Duration::from_millis(100));
         running.runtime.shutdown_timeout(Duration::from_secs(1));
-        // Session tasks may have been dropped mid-flight; release their input
-        // and stop any dictation they left running.
+        // Session tasks may have been dropped mid-flight; release their input.
         let ids: Vec<SessionId> = self.shared.state().sessions.drain().map(|(id, _)| id).collect();
         for id in ids {
             self.shared.interrupts.end(id);
             self.shared.engine(Command::EndSession(id));
-            self.shared.delegate.voice_stop(id, true);
-        }
-        // A delegate start may have been in flight during runtime shutdown.
-        // With sessions removed, cancel its registration under the voice lock.
-        self.shared.cancel_voices();
-        let approvals: Vec<u64> = self.shared.state().approvals.drain().map(|(id, _)| id).collect();
-        for id in approvals {
-            self.shared.emit(HostEvent::ApprovalEnded { id });
         }
         self.shared.emit(HostEvent::Stopped);
         self.shared.emit(HostEvent::SessionsChanged);
@@ -540,22 +458,6 @@ impl CoreHost {
     pub fn update_config(&self, config: HostConfig) {
         let previous = self.shared.config();
         *self.shared.config.write().unwrap_or_else(|p| p.into_inner()) = config.clone();
-        if previous.allow_shell && !config.allow_shell {
-            self.shared.interrupts.stop_shell_commands();
-        }
-        if previous.voice_available && !config.voice_available {
-            self.shared.cancel_voices();
-        }
-        if previous.allow_shell != config.allow_shell || previous.voice_available != config.voice_available {
-            let permission = (self.shared.permission)();
-            let sessions: Vec<_> =
-                self.shared.state().sessions.values().map(|s| (s.tx.clone(), s.info.secure)).collect();
-            for (tx, secure) in sessions {
-                let features =
-                    Features { voice: config.voice_available, shell: config.allow_shell, secure, permission };
-                let _ = tx.send(Outgoing::Message(ServerMessage::Features { features }));
-            }
-        }
         if previous.link_host != config.link_host || previous.host_name != config.host_name {
             self.shared.emit(HostEvent::PairingChanged);
         }
@@ -564,34 +466,25 @@ impl CoreHost {
     pub fn pairing_info(&self) -> PairingInfo {
         let config = self.shared.config();
         let port = self.shared.port.load(Ordering::Relaxed);
-        let network = network_addresses();
-        let addresses: Vec<IpAddr> = network.iter().map(|(ip, _)| *ip).collect();
+        let addresses = lan_addresses();
         let ip = addresses.first().map(IpAddr::to_string).unwrap_or_else(|| "127.0.0.1".into());
         let host = config.host_name.trim().trim_end_matches('.').to_string();
-        let custom = match &config.link_host {
-            LinkHost::Custom { address } => custom_link(address, port),
-            _ => None,
+        let link_host = match config.link_host {
+            LinkHost::IpAddress => ip,
+            LinkHost::HostName if !host.is_empty() => host,
+            LinkHost::HostName => ip,
         };
-        let (address, secure_address) = custom.unwrap_or_else(|| {
-            let link_host = match &config.link_host {
-                LinkHost::IpAddress => ip,
-                LinkHost::HostName | LinkHost::Custom { .. } if !host.is_empty() => host,
-                LinkHost::HostName | LinkHost::Custom { .. } => ip,
-            };
-            (format!("http://{link_host}:{port}"), format!("https://{link_host}:{port}"))
-        });
+        let secure_address = format!("https://{link_host}:{port}");
         let mut state = self.shared.state();
         let now = Instant::now();
         state.pairing.refresh(now);
         let info = PairingInfo {
-            link: format!("{address}/#pair={}", state.pairing.code()),
+            link: format!("{secure_address}/#pair={}", state.pairing.code()),
+            setup_link: format!("http://{link_host}:{port}/"),
             secure_address,
-            address,
-            pin: state.pairing.pin().to_string(),
             expires_in_secs: state.pairing.expires_in(now).as_secs() as u32,
             port,
             addresses: addresses.iter().map(IpAddr::to_string).collect(),
-            vpn_addresses: network.iter().filter(|(_, vpn)| *vpn).map(|(ip, _)| ip.to_string()).collect(),
             ca_fingerprint: String::new(),
         };
         drop(state);
@@ -606,16 +499,10 @@ impl CoreHost {
         PairingInfo { ca_fingerprint: fingerprint, ..info }
     }
 
-    /// Invalidate the current QR code and PIN.
+    /// Invalidate the current QR code.
     pub fn renew_pairing(&self) {
         self.shared.state().pairing.rotate(Instant::now());
         self.shared.emit(HostEvent::PairingChanged);
-    }
-
-    /// Tell the core whether the PIN is on screen. The PIN is only accepted
-    /// while it is shown, and for a few minutes after it is hidden.
-    pub fn set_pin_shown(&self, shown: bool) {
-        self.shared.state().pairing.set_pin_shown(shown, Instant::now());
     }
 
     pub fn connected_devices(&self) -> Vec<ConnectedDevice> {
@@ -625,6 +512,7 @@ impl CoreHost {
     }
 
     pub fn trusted_devices(&self) -> Vec<TrustedDevice> {
+        self.shared.prune_trust();
         self.shared
             .state()
             .trust
@@ -637,7 +525,6 @@ impl CoreHost {
     pub fn forget_device(&self, id: String) {
         let removed = self.shared.state().trust.remove(&id);
         self.shared.save_trust();
-        self.shared.device_settings().remove(&id);
         self.close_device(&id, "This device was removed on the Mac. Pair again to reconnect.");
         if removed {
             self.shared.emit(HostEvent::DevicesChanged);
@@ -647,7 +534,6 @@ impl CoreHost {
     pub fn forget_all_devices(&self) {
         self.shared.state().trust.clear();
         self.shared.save_trust();
-        self.shared.device_settings().retain(&[]);
         self.close_sessions("All devices were removed on the Mac. Pair again to reconnect.", false);
         self.shared.emit(HostEvent::DevicesChanged);
     }
@@ -677,14 +563,6 @@ impl CoreHost {
         }
     }
 
-    pub fn respond_approval(&self, id: u64, allow: bool) {
-        let pending = self.shared.state().approvals.remove(&id);
-        if let Some(pending) = pending {
-            let _ = pending.reply.send(allow);
-            self.shared.emit(HostEvent::ApprovalEnded { id });
-        }
-    }
-
     /// Ignore all input from devices until resumed. Held keys are released.
     pub fn set_paused(&self, paused: bool) {
         {
@@ -695,9 +573,6 @@ impl CoreHost {
             state.paused = paused;
         }
         self.shared.interrupts.set_paused(paused);
-        if paused {
-            self.shared.cancel_voices();
-        }
         self.shared.engine(Command::SetPaused(paused));
         self.shared.broadcast(ServerMessage::Paused { paused });
     }
@@ -731,11 +606,6 @@ impl CoreHost {
         }
     }
 
-    /// Apps launched, quit, hid or changed focus.
-    pub fn apps_changed(&self) {
-        self.shared.broadcast(ServerMessage::AppsChanged);
-    }
-
     pub fn set_input_timing(&self, repeat_delay_ms: u32, repeat_interval_ms: u32, double_click_ms: u32) {
         let defaults = Tuning::default();
         let ms = |v: u32, lo: u64, hi: u64| Duration::from_millis((v as u64).clamp(lo, hi));
@@ -749,62 +619,7 @@ impl CoreHost {
 
     /// Accessibility permission was granted or revoked.
     pub fn permission_changed(&self) {
-        let permission = (self.shared.permission)();
-        let config = self.shared.config();
-        let sessions: Vec<_> = self.shared.state().sessions.values().map(|s| (s.tx.clone(), s.info.secure)).collect();
-        for (tx, secure) in sessions {
-            let features = Features { voice: config.voice_available, shell: config.allow_shell, secure, permission };
-            let _ = tx.send(Outgoing::Message(ServerMessage::Features { features }));
-        }
-    }
-
-    pub fn voice_update(&self, session: u64, update: VoiceUpdate) {
-        // Serialize delivery with revocation, including a rapid pause/resume.
-        let mut voices = self.shared.voices();
-        let Some(accepted) = voices.accepted.get_mut(&session) else { return };
-        if !accepted.contains(&update.request_id) {
-            return;
-        }
-        if matches!(
-            update.state,
-            crate::protocol::VoiceState::Stopped
-                | crate::protocol::VoiceState::Unavailable
-                | crate::protocol::VoiceState::Error
-        ) {
-            accepted.retain(|id| *id != update.request_id);
-            if accepted.is_empty() {
-                voices.accepted.remove(&session);
-            }
-            if voices.active.get(&session) == Some(&update.request_id) {
-                voices.active.remove(&session);
-            }
-        }
-        if self.shared.should_stop(session) || !self.shared.config().voice_available {
-            return;
-        }
-        self.shared.send_to(
-            session,
-            ServerMessage::Voice {
-                id: update.request_id,
-                state: update.state,
-                text: update.text,
-                is_final: update.is_final,
-                message: update.message,
-            },
-        );
-    }
-
-    pub fn deck_json(&self) -> String {
-        serde_json::to_string_pretty(&self.shared.state().deck).unwrap_or_default()
-    }
-
-    pub fn set_deck_json(&self, json: String) -> Result<(), HostError> {
-        let deck: Deck = serde_json::from_str(&json).map_err(|e| HostError::new(format!("invalid deck: {e}")))?;
-        server::save_deck(&self.shared, deck).map_err(|e| HostError::new(e.to_string()))
-    }
-
-    pub fn reset_deck(&self) {
-        let _ = server::save_deck(&self.shared, Deck::default());
+        self.shared.broadcast(ServerMessage::Features { features: self.shared.features() });
     }
 
     /// The CA certificate (DER) to install on devices for trusted HTTPS.
@@ -822,5 +637,69 @@ impl CoreHost {
 impl Drop for CoreHost {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(addr: &str, prefix: u8) -> Network {
+        Network { addr: addr.parse().unwrap(), prefix }
+    }
+
+    #[test]
+    fn only_peers_on_the_macs_own_subnets_may_connect() {
+        let home = [net("192.168.1.10", 24), net("fe80::1c2:3ff:fe4a:5b6c", 64), net("2001:db8:5:6::10", 64)];
+        for ok in ["192.168.1.42", "::ffff:192.168.1.42", "127.0.0.1", "::1"] {
+            assert!(peer_allowed(ok.parse().unwrap(), &home), "{ok}");
+        }
+        for bad in [
+            // IPv6 isn't served at all: link-local peers can arrive over
+            // AirDrop (awdl0) or a VPN's utun with no way to tell them apart.
+            "fe80::aa:bb",
+            "2001:db8:5:6::99",
+            "192.168.2.42",
+            "10.0.0.5",
+            "8.8.8.8",
+            "100.101.2.3",
+            "2001:db8:5:7::99",
+            "2a00:1450:4001::1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+        ] {
+            assert!(!peer_allowed(bad.parse().unwrap(), &home), "{bad}");
+        }
+        assert!(!peer_allowed("192.168.1.42".parse().unwrap(), &[]), "no networks, no peers");
+    }
+
+    #[test]
+    fn absurd_netmasks_never_open_the_door() {
+        assert!(!peer_allowed("8.8.8.8".parse().unwrap(), &[net("192.168.1.10", 0)]));
+        assert!(!peer_allowed("9.9.9.9".parse().unwrap(), &[net("10.0.0.1", 4)]));
+        assert!(!peer_allowed("2a00::1".parse().unwrap(), &[net("2001:db8::1", 0)]));
+        assert!(peer_allowed("192.168.1.10".parse().unwrap(), &[net("192.168.1.10", 32)]));
+    }
+
+    #[test]
+    fn the_network_fingerprint_changes_with_the_network_not_with_privacy_addresses() {
+        let home = [net("192.168.1.10", 24), net("2001:db8:5:6::aaaa", 64), net("fe80::1", 64)];
+        let rotated = [net("192.168.1.10", 24), net("2001:db8:5:6::bbbb", 64), net("fe80::2", 64)];
+        assert_eq!(network_fingerprint_of(&home), ["192.168.1.10/24", "2001:db8:5:6::/64"]);
+        assert_eq!(network_fingerprint_of(&home), network_fingerprint_of(&rotated), "IPv6 privacy addresses rotate");
+        // Same IPv4 setup, different network: the IPv6 prefix tells them apart.
+        let cafe = [net("192.168.1.10", 24), net("2001:db8:99:1::aaaa", 64)];
+        assert_ne!(network_fingerprint_of(&home), network_fingerprint_of(&cafe));
+        let other_mask = [net("192.168.1.10", 16)];
+        assert_ne!(network_fingerprint_of(&home[..1]), network_fingerprint_of(&other_mask));
+        assert!(network_fingerprint_of(&[]).is_empty());
+    }
+
+    #[test]
+    fn vpn_and_peer_to_peer_interfaces_are_not_local_networks() {
+        assert!(is_vpn("utun3") && is_vpn("wg0") && is_vpn("ipsec0"));
+        assert!(is_peer_to_peer("awdl0") && is_peer_to_peer("llw0"));
+        assert!(!is_vpn("en0") && !is_peer_to_peer("en0") && !is_vpn("bridge100"));
     }
 }

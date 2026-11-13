@@ -7,7 +7,7 @@ struct AdvancedPane: View {
     var body: some View {
         @Bindable var preferences = preferences
         Form {
-            Section("Server") {
+            Section("Phone Control") {
                 LabeledContent("Status") {
                     HStack(spacing: 6) {
                         StatusDot(color: statusColor)
@@ -18,23 +18,12 @@ struct AdvancedPane: View {
                 }
                 if let pairing = host.pairing, host.isRunning, !pairing.addresses.isEmpty {
                     LabeledContent(pairing.addresses.count == 1 ? "IP address" : "IP addresses") {
-                        Text(pairing.addresses.map { pairing.vpnAddresses.contains($0) ? "\($0) (VPN)" : $0 }.joined(separator: "\n"))
+                        Text(pairing.addresses.joined(separator: "\n"))
                             .font(.body.monospaced())
                             .multilineTextAlignment(.trailing)
                             .textSelection(.enabled)
                             .foregroundStyle(.secondary)
                     }
-                }
-                DescribedToggle(
-                    "Accept connections through a proxy on this Mac",
-                    detail: "Only for a reverse proxy you run on this Mac, such as Caddy, nginx or a VPN’s HTTPS sharing. CmdPalm then believes the proxy about which device is connecting and whether the connection is encrypted. Leave this off otherwise.",
-                    isOn: $preferences.allowLocalProxy
-                )
-                LabeledContent {
-                    Button("Restart Server") { host.restart() }
-                } label: {
-                    Text("Restart the server")
-                    Text("Every device disconnects briefly and reconnects on its own.")
                 }
             }
 
@@ -45,7 +34,7 @@ struct AdvancedPane: View {
                     }
                 } label: {
                     Text("Log detail")
-                    Text("Takes effect the next time CmdPalm opens.")
+                    Text("Takes effect the next time PalmLite opens.")
                 }
                 LabeledContent {
                     HStack {
@@ -74,7 +63,7 @@ struct AdvancedPane: View {
     private var statusText: String {
         switch host.status {
         case .starting: "Starting…"
-        case .stopped: "Stopped"
+        case .stopped: "Off"
         case let .failed(message): "Couldn’t start: \(message)"
         case let .running(port): host.paused ? "Paused on port \(String(port))" : "Running on port \(String(port))"
         }

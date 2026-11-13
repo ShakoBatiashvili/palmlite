@@ -41,12 +41,11 @@ class FakeSocket {
 
 const welcome = {
   t: 'welcome',
-  v: 1,
+  v: 2,
   host: { name: 'Mac', version: '1.0', os: 'macOS' },
-  sessionKey: 'k',
-  features: { voice: false, shell: false, secure: false, permission: true },
-  deck: { version: 1, pages: [] },
+  features: { secure: true, permission: true },
   paused: false,
+  capsLock: false,
 }
 
 type Connection = typeof import('../src/lib/connection')
@@ -67,7 +66,7 @@ beforeEach(async () => {
   vi.stubGlobal('WebSocket', FakeSocket)
   FakeSocket.all = []
   localStorage.clear()
-  localStorage.setItem('cmdpalm.token', 'saved')
+  localStorage.setItem('palmlite.token', 'saved')
   vi.resetModules()
   conn = await import('../src/lib/connection')
 })
@@ -119,35 +118,6 @@ describe('reconnecting', () => {
     vi.advanceTimersByTime(1000)
     expect(FakeSocket.all).toHaveLength(2)
   })
-
-  it('waits as long as it takes for approval once the socket is open', () => {
-    localStorage.clear()
-    conn.connect({ method: 'approve' })
-    last().open()
-    last().receive({ t: 'pending' })
-    const socket = last()
-    for (let i = 0; i < 30; i++) {
-      vi.advanceTimersByTime(2000)
-      const ping = socket.sent.at(-1) as { t: string; id: number }
-      if (ping.t === 'ping') socket.receive({ t: 'pong', id: ping.id })
-    }
-    expect(conn.state.status).toBe('pending')
-    expect(FakeSocket.all).toHaveLength(1)
-  })
-
-  it('notices when the Mac goes quiet while waiting for approval', () => {
-    localStorage.clear()
-    conn.connect({ method: 'approve' })
-    last().open()
-    last().receive({ t: 'pending' })
-    vi.advanceTimersByTime(8000)
-    expect(conn.state.status).toBe('idle')
-    expect(conn.state.byeReason).toBe(
-      'Lost the connection to the Mac while waiting for approval. Check that this phone is on the same network as the Mac, then try again.',
-    )
-    vi.advanceTimersByTime(30000)
-    expect(FakeSocket.all).toHaveLength(1)
-  })
 })
 
 describe('pairing on a slow network', () => {
@@ -185,7 +155,7 @@ describe('pairing on a slow network', () => {
     last().open()
     last().receive({ ...welcome, token: 'new' })
     expect(conn.state.status).toBe('connected')
-    expect(localStorage.getItem('cmdpalm.token')).toBe('new')
+    expect(localStorage.getItem('palmlite.token')).toBe('new')
   })
 
   it('does not try again once the Mac has answered', () => {
@@ -216,7 +186,7 @@ describe('bye', () => {
     first.drop()
     expect(conn.state.status).toBe('idle')
     expect(conn.state.byeReason).toBe('Disconnected from the Mac.')
-    expect(localStorage.getItem('cmdpalm.token')).toBe('saved')
+    expect(localStorage.getItem('palmlite.token')).toBe('saved')
     conn.reconnectSoon()
     document.dispatchEvent(new Event('visibilitychange'))
     dispatchEvent(new Event('online'))
@@ -229,69 +199,19 @@ describe('bye', () => {
   })
 })
 
-describe('while reconnecting', () => {
-  it('doesn’t show deck changes the Mac never received', async () => {
-    const deck = await import('../src/lib/deck')
-    const first = connected()
-    const saving = deck.saveDeck({ version: 1, pages: [deck.newPage('New')] })
-    first.drop()
-    expect(await saving).toBe(false)
-    expect(await deck.saveDeck({ version: 1, pages: [] })).toBe(false)
-    // The last deck the Mac confirmed, not either edit.
-    expect(conn.state.deck?.pages).toEqual([])
-    expect(conn.state.notices.at(-1)?.code).toBe('deck')
-  })
-
-  it('restores the confirmed deck after an edit in place is rejected', async () => {
-    const deck = await import('../src/lib/deck')
-    const socket = connected()
-    conn.state.deck!.pages.push(deck.newPage('Dragged'))
-    socket.receive({ t: 'notice', level: 'error', code: 'deck', message: 'Too many pages.' })
-    expect(conn.state.deck?.pages).toEqual([])
-  })
-
-  it('asks for the app list again once connected', async () => {
-    const apps = await import('../src/lib/apps')
-    const first = connected()
-    first.drop()
-    apps.loadApps(true)
-    vi.advanceTimersByTime(1000)
-    last().open()
-    last().receive(welcome)
-    expect(last().sent).toContainEqual({ t: 'apps' })
-  })
-})
-
 describe('denied', () => {
   it('forgets the token only when the Mac no longer knows it', () => {
     conn.connect()
     last().open()
     last().receive({ t: 'denied', reason: 'incompatible' })
     expect(conn.state.status).toBe('denied')
-    expect(localStorage.getItem('cmdpalm.token')).toBe('saved')
+    expect(localStorage.getItem('palmlite.token')).toBe('saved')
 
     conn.connect()
     last().open()
     last().receive({ t: 'denied', reason: 'unknown' })
     expect(conn.state.status).toBe('idle')
-    expect(localStorage.getItem('cmdpalm.token')).toBeNull()
-  })
-})
-
-describe('actions', () => {
-  it('fails pending actions when the connection drops', async () => {
-    const socket = connected()
-    const result = conn.runAction({ kind: 'system', name: 'missionControl' })
-    socket.drop()
-    await expect(result).resolves.toEqual({ ok: false, message: 'Lost the connection to the Mac.' })
-  })
-
-  it('resolves with the Mac’s answer', async () => {
-    const socket = connected()
-    const result = conn.runAction({ kind: 'system', name: 'missionControl' })
-    const sent = socket.sent.at(-1) as { id: number }
-    socket.receive({ t: 'actionResult', id: sent.id, ok: false, message: 'Nope.' })
-    await expect(result).resolves.toEqual({ ok: false, message: 'Nope.' })
+    expect(localStorage.getItem('palmlite.token')).toBeNull()
   })
 })
 
@@ -306,10 +226,19 @@ describe('pairing', () => {
 
   it('stays connecting when there is no saved token', () => {
     localStorage.clear()
-    conn.connect({ method: 'pin', pin: '123456' })
+    conn.connect({ method: 'pair', code: 'abc' })
     conn.connect()
     expect(conn.state.status).toBe('connecting')
     expect(FakeSocket.all).toHaveLength(1)
+  })
+
+  it('says hello with protocol 2 and only the one-time code', () => {
+    localStorage.clear()
+    conn.connect({ method: 'pair', code: 'abc' })
+    last().open()
+    expect(last().sent).toEqual([
+      { t: 'hello', v: 2, device: expect.objectContaining({ id: expect.any(String) }), auth: { method: 'pair', code: 'abc' }, remember: true },
+    ])
   })
 
   it('reads the pairing link once and drops it from the address bar', async () => {
@@ -323,13 +252,23 @@ describe('pairing', () => {
   })
 })
 
+describe('the socket address', () => {
+  it('is always encrypted, on the page’s own host', () => {
+    expect(conn.socketUrl({ protocol: 'https:', host: 'mac.local:8790' }, false)).toBe('wss://mac.local:8790/ws')
+    // A built page never falls back to an unencrypted socket.
+    expect(conn.socketUrl({ protocol: 'http:', host: 'mac.local:8790' }, false)).toBe('wss://mac.local:8790/ws')
+    // Only the dev server, which proxies to the Mac over TLS, gets a plain one.
+    expect(conn.socketUrl({ protocol: 'http:', host: 'localhost:5173' }, true)).toBe('ws://localhost:5173/ws')
+  })
+})
+
 describe('disconnecting here', () => {
   it('keeps the pairing so the device can reconnect', () => {
     connected()
     conn.disconnect(false)
     expect(conn.state.status).toBe('idle')
     expect(conn.state.byeReason).toBe('')
-    expect(localStorage.getItem('cmdpalm.token')).toBe('saved')
+    expect(localStorage.getItem('palmlite.token')).toBe('saved')
     conn.connect()
     expect(FakeSocket.all).toHaveLength(2)
   })

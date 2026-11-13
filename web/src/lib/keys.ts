@@ -2,7 +2,8 @@
 // Labels come from the Mac's active input source when available so the caps
 // always show what the Mac will type.
 
-import { Mod, type KeyboardLayout, type MediaKey, type SystemAction } from './protocol'
+import { Mod, type KeyboardLayout, type MediaKey } from './protocol'
+import type { Shortcut } from './shortcuts'
 
 export const Key = {
   A: 0x00, S: 0x01, D: 0x02, F: 0x03, H: 0x04, G: 0x05, Z: 0x06, X: 0x07, C: 0x08, V: 0x09,
@@ -53,16 +54,6 @@ export const MOD_ORDER: { mod: number; code: number; symbol: string; name: strin
   { mod: Mod.Command, code: Key.Command, symbol: '⌘', name: 'Command' },
   { mod: Mod.Fn, code: Key.Fn, symbol: 'fn', name: 'Function' },
 ]
-
-/** The keys on the right of a Mac keyboard, which some apps treat differently. */
-export const RIGHT_MODS: typeof MOD_ORDER = [
-  { mod: Mod.RightControl, code: Key.RightControl, symbol: '⌃', name: 'Right Control' },
-  { mod: Mod.RightOption, code: Key.RightOption, symbol: '⌥', name: 'Right Option' },
-  { mod: Mod.RightShift, code: Key.RightShift, symbol: '⇧', name: 'Right Shift' },
-  { mod: Mod.RightCommand, code: Key.RightCommand, symbol: '⌘', name: 'Right Command' },
-]
-
-export const ALL_MODS = [...MOD_ORDER, ...RIGHT_MODS]
 
 /** US ANSI labels, used until the Mac reports its layout. */
 const US: Record<number, [string, string]> = {
@@ -158,7 +149,7 @@ export type KeySpec =
   | { kind: 'special'; code: number; label: string; symbol?: string; width?: number; align?: 'left' | 'right' }
   | { kind: 'mod'; code: number; mod: number; label: string; symbol: string; width?: number; align?: 'left' | 'right' }
   | { kind: 'arrows' }
-  | { kind: 'fn'; code: number; label: string; media?: MediaKey; system?: SystemAction; mediaLabel?: string }
+  | { kind: 'fn'; code: number; label: string; media?: MediaKey; shortcut?: Shortcut; mediaLabel?: string }
 
 const char = (code: number, width?: number): KeySpec => ({ kind: 'char', code, width })
 
@@ -172,8 +163,8 @@ export function keyboardRows(iso: boolean): KeySpec[][] {
       { kind: 'special', code: Key.Escape, label: 'esc', width: 1.4, align: 'left' },
       { kind: 'fn', code: Key.F1, label: 'F1', media: 'brightnessDown', mediaLabel: 'brightness down' },
       { kind: 'fn', code: Key.F2, label: 'F2', media: 'brightnessUp', mediaLabel: 'brightness up' },
-      { kind: 'fn', code: Key.F3, label: 'F3', system: 'missionControl', mediaLabel: 'mission control' },
-      { kind: 'fn', code: Key.F4, label: 'F4', system: 'spotlight', mediaLabel: 'spotlight' },
+      { kind: 'fn', code: Key.F3, label: 'F3', shortcut: 'missionControl', mediaLabel: 'mission control' },
+      { kind: 'fn', code: Key.F4, label: 'F4', shortcut: 'spotlight', mediaLabel: 'spotlight' },
       { kind: 'fn', code: Key.F5, label: 'F5', media: 'illuminationDown', mediaLabel: 'backlight down' },
       { kind: 'fn', code: Key.F6, label: 'F6', media: 'illuminationUp', mediaLabel: 'backlight up' },
       { kind: 'fn', code: Key.F7, label: 'F7', media: 'previous', mediaLabel: 'previous' },
@@ -222,18 +213,6 @@ export function keyboardRows(iso: boolean): KeySpec[][] {
   ]
 }
 
-/** Human-readable name for a key position, used in combo labels. */
-export function keyName(code: number, labels: LabelMap): string {
-  const special: Record<number, string> = {
-    [Key.Return]: RETURN, [Key.Tab]: '⇥', [Key.Space]: 'Space', [Key.Delete]: '⌫', [Key.Escape]: 'esc',
-    [Key.ForwardDelete]: '⌦', [Key.Left]: '←', [Key.Right]: '→', [Key.Up]: '↑', [Key.Down]: '↓',
-    [Key.Home]: '⇱', [Key.End]: '⇲', [Key.PageUp]: '⇞', [Key.PageDown]: '⇟', [Key.CapsLock]: '⇪',
-    [Key.F1]: 'F1', [Key.F2]: 'F2', [Key.F3]: 'F3', [Key.F4]: 'F4', [Key.F5]: 'F5', [Key.F6]: 'F6',
-    [Key.F7]: 'F7', [Key.F8]: 'F8', [Key.F9]: 'F9', [Key.F10]: 'F10', [Key.F11]: 'F11', [Key.F12]: 'F12',
-  }
-  return special[code] ?? (labels.label(code, 0) || `#${code}`)
-}
-
 const DOM_CODES: Record<string, number> = {
   Minus: Key.Minus, Equal: Key.Equal, BracketLeft: Key.LeftBracket, BracketRight: Key.RightBracket,
   Backslash: Key.Backslash, Semicolon: Key.Semicolon, Quote: Key.Quote, Comma: Key.Comma,
@@ -256,22 +235,9 @@ export function fromDomCode(code: string): number | undefined {
   return DOM_CODES[code]
 }
 
-export const SPECIAL_KEYS: { code: number; label: string }[] = [
-  { code: Key.Return, label: 'Return' }, { code: Key.Tab, label: 'Tab' }, { code: Key.Space, label: 'Space' },
-  { code: Key.Delete, label: 'Delete' }, { code: Key.ForwardDelete, label: 'Fwd Del' }, { code: Key.Escape, label: 'Esc' },
-  { code: Key.Left, label: '←' }, { code: Key.Right, label: '→' }, { code: Key.Up, label: '↑' }, { code: Key.Down, label: '↓' },
-  { code: Key.Home, label: 'Home' }, { code: Key.End, label: 'End' }, { code: Key.PageUp, label: 'Page Up' },
-  { code: Key.PageDown, label: 'Page Down' },
-  ...Array.from({ length: 12 }, (_, i) => ({ code: Key[`F${i + 1}` as keyof typeof Key], label: `F${i + 1}` })),
-]
-
 export function modsLabel(mods: number): string {
   const plain = plainMods(mods)
   return MOD_ORDER.filter((m) => (plain & m.mod) !== 0)
     .map((m) => m.symbol)
     .join('')
-}
-
-export function comboLabel(code: number, mods: number, labels: LabelMap): string {
-  return `${modsLabel(mods)}${keyName(code, labels)}`
 }

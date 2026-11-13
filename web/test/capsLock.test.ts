@@ -12,7 +12,7 @@ beforeEach(async () => {
   vi.stubGlobal('fetch', () => Promise.reject(new Error('offline')))
   FakeSocket.all = []
   localStorage.clear()
-  localStorage.setItem('cmdpalm.token', 'saved')
+  localStorage.setItem('palmlite.token', 'saved')
   vi.resetModules()
   conn = await import('../src/lib/connection')
 })
@@ -23,11 +23,11 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function connect(capsLock?: boolean) {
+function connect(capsLock: boolean) {
   conn.connect()
   const socket = lastSocket()
   socket.open()
-  socket.receive({ ...welcome, ...(capsLock === undefined ? {} : { capsLock }) })
+  socket.receive({ ...welcome, capsLock })
   return socket
 }
 
@@ -47,20 +47,8 @@ describe('Caps Lock', () => {
     expect(caps().attributes('aria-pressed')).toBe('false')
   })
 
-  it('lights a custom key that sends Caps Lock, and starts off for Macs that don’t say', async () => {
-    const socket = connect()
+  it('starts off when the Mac says it is off', () => {
+    connect(false)
     expect(conn.state.capsLock).toBe(false)
-    const { Key } = await import('../src/lib/keys')
-    const { default: CustomKeyboard } = await import('../src/components/CustomKeyboard.vue')
-    const board = {
-      id: 'b', name: 'Test', cols: 1, rows: 1, trackpad: false,
-      keys: [{ id: 'caps', x: 0, y: 0, w: 1, h: 1, action: { kind: 'key' as const, code: Key.CapsLock, mods: 0 } }],
-    }
-    const view = mount(CustomKeyboard, { props: { board, editing: false }, attachTo: document.body })
-    expect(view.find('.caps-light').exists()).toBe(false)
-    socket.receive({ t: 'capsLock', on: true })
-    await nextTick()
-    expect(view.find('.caps-light').exists()).toBe(true)
-    expect(view.find('.key').classes()).toContain('is-caps')
   })
 })

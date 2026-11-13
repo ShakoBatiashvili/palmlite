@@ -50,16 +50,11 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
-      - run: bun install --frozen-lockfile
+      # No dependency runs install scripts.
+      - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run lint
       - run: bun run test
       - run: bun run build
-      - name: Check release scripts
-        # The scripts in scripts/ use the phone client's lint and TypeScript setup.
-        working-directory: .
-        run: |
-          web/node_modules/.bin/oxlint scripts
-          web/node_modules/.bin/tsc -p scripts
 
   app:
     name: Mac app
@@ -86,16 +81,14 @@ jobs:
           brew update
           brew install xcodegen actionlint
           brew upgrade xcodegen actionlint
-      - name: Check release tooling and workflows
-        run: |
-          actionlint
-          bun test ./scripts/tests
+      - name: Check workflows
+        run: actionlint
       - name: Generate Swift bindings
         # XcodeGen must see the generated Swift file on a fresh checkout.
         run: scripts/build-core.sh
       - name: Build phone client
         working-directory: web
-        run: bun install --frozen-lockfile && bun run build
+        run: bun install --frozen-lockfile --ignore-scripts && bun run build
       - name: Generate project
         working-directory: apple
         run: xcodegen generate

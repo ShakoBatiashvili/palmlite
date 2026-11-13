@@ -1,5 +1,5 @@
-// Live typing: turn each change in a text field into "delete N, insert S"
-// against the end of the text, which is where the Mac's caret is.
+// Text helpers. Live typing turns each change in a text field into "delete N,
+// insert S" against the end of the text, which is where the Mac's caret is.
 
 const segmenter = typeof Intl !== 'undefined' && 'Segmenter' in Intl ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null
 
@@ -9,18 +9,15 @@ export function graphemes(text: string): string[] {
   return Array.from(text)
 }
 
-/**
- * Undo the typographic quotes, dashes and ellipses that phone keyboards put
- * in as you type (Smart Punctuation on iPhone). A shell reads them as other
- * characters, so a quoted argument or an option like --help stops working.
- */
-export function plainPunctuation(text: string): string {
-  return text
-    .replace(/[“”„‟″]/g, '"')
-    .replace(/[‘’‚‛′]/g, "'")
-    .replace(/—/g, '--')
-    .replace(/–/g, '-')
-    .replace(/…/g, '...')
+/** The most UTF-8 bytes the Mac types from one `text` or `edit` message. */
+export const MAX_TEXT_BYTES = 4096
+
+const encoder = new TextEncoder()
+
+/** Whether the Mac would refuse `text` as too long to type at once. */
+export function tooLong(text: string): boolean {
+  // Each UTF-16 unit is at most 3 bytes of UTF-8, so short text needs no encoding.
+  return text.length * 3 > MAX_TEXT_BYTES && encoder.encode(text).length > MAX_TEXT_BYTES
 }
 
 /** A field the on-screen keyboard types into. */

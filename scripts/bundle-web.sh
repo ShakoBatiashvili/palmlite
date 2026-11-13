@@ -1,21 +1,21 @@
 #!/bin/bash
 # Builds the phone client and copies it into the app bundle. Xcode runs this
-# after compiling; set CMDPALM_SKIP_WEB=1 to reuse an existing web/dist.
+# after compiling; set PALMLITE_SKIP_WEB=1 (or the older CMDPALM_SKIP_WEB=1)
+# to reuse an existing web/dist.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 WEB="$ROOT/web"
-export PATH="$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
-if [[ "${CMDPALM_SKIP_WEB:-0}" != "1" || ! -f "$WEB/dist/index.html" ]]; then
-  if ! command -v bun >/dev/null; then
-    echo "error: bun not found. Install it from https://bun.sh" >&2
-    exit 1
-  fi
+if [[ "${PALMLITE_SKIP_WEB:-${CMDPALM_SKIP_WEB:-0}}" != "1" || ! -f "$WEB/dist/index.html" ]]; then
+  # Only the pinned, hash-checked bun in .tools/bin; never one from the PATH.
+  BUN="$("$ROOT/scripts/fetch-bun.sh" --check)"
+  export PATH="$(dirname "$BUN"):$PATH"
   cd "$WEB"
-  # Quick when nothing changed, and picks up lockfile updates.
-  bun install --frozen-lockfile
-  bun run build
+  # Quick when nothing changed. Dependencies come only from the lockfile, and
+  # their install scripts never run.
+  "$BUN" install --frozen-lockfile --ignore-scripts
+  "$BUN" run build
 fi
 
 if [[ -n "${TARGET_BUILD_DIR:-}" && -n "${UNLOCALIZED_RESOURCES_FOLDER_PATH:-}" ]]; then

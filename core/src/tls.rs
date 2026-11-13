@@ -1,10 +1,10 @@
 //! HTTPS for the local server.
 //!
 //! Browsers only allow the microphone (and installable web apps) on secure
-//! origins, so the server also speaks TLS on the same port. CmdPalm creates a
+//! origins, so the server also speaks TLS on the same port. PalmLite creates a
 //! private certificate authority once and issues a short-lived server
 //! certificate for the Mac's current names and addresses. Installing the CA
-//! on the phone (served at `/cmdpalm.crt`) removes the browser warning.
+//! on the phone (served at `/palmlite.crt`) removes the browser warning.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -91,7 +91,7 @@ fn ca_params(name: &str, expires: OffsetDateTime) -> CertificateParams {
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, name);
-    dn.push(DnType::OrganizationName, "CmdPalm");
+    dn.push(DnType::OrganizationName, "PalmLite");
     params.distinguished_name = dn;
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
@@ -172,7 +172,7 @@ fn build_identity(dir: &Path, names: &[String], reissue: bool) -> Result<Identit
             changed = true;
             let key = KeyPair::generate()?;
             let suffix = &crate::auth::random_token(4)[..4];
-            let name = format!("CmdPalm Local Authority {suffix}");
+            let name = format!("PalmLite Local Authority {suffix}");
             let expires = now + Duration::days(365 * CA_YEARS);
             let cert = ca_params(&name, expires).self_signed(&key)?;
             store::save_bytes(&paths.ca_key, key.serialize_pem().as_bytes())?;
@@ -196,7 +196,7 @@ fn build_identity(dir: &Path, names: &[String], reissue: bool) -> Result<Identit
             let mut dn = DistinguishedName::new();
             dn.push(
                 DnType::CommonName,
-                names.iter().find(|n| n.ends_with(".local")).cloned().unwrap_or_else(|| "CmdPalm".into()),
+                names.iter().find(|n| n.ends_with(".local")).cloned().unwrap_or_else(|| "PalmLite".into()),
             );
             params.distinguished_name = dn;
             params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];

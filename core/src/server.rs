@@ -1,5 +1,9 @@
-//! The local server: one port that speaks HTTP and HTTPS, serves the web
-//! client and app icons, and upgrades `/ws` to the control WebSocket.
+//! The local server: one port that speaks HTTP and HTTPS.
+//!
+//! PalmLite: HTTPS serves the web client and upgrades `/ws` to the control
+//! WebSocket. Plain HTTP exists only to hand out the CA certificate on first
+//! setup: it serves a static instructions page and the certificate, nothing
+//! else. Only peers on the Mac's own subnets may connect at all.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -16,104 +20,46 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::api::HostEvent;
-use crate::deck::{Deck, DeckError};
-use crate::host::{Shared, lan_addresses};
-use crate::protocol::ServerMessage;
-use crate::{auth, session, store, tls};
+use crate::host::{Shared, lan_addresses, local_networks, peer_allowed};
+use crate::{auth, session, tls};
 
 const PORT_ATTEMPTS: u16 = 20;
 const HEAD_LIMIT: usize = 16 * 1024;
-const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadlines before a device has proven anything. Phones on the same Wi-Fi
+/// need a fraction of this; short limits keep idle sockets from holding the
+/// connection slots real phones need.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const TLS_TIMEOUT: Duration = Duration::from_secs(10);
-const ICON_CACHE_LIMIT: usize = 256;
+const TLS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Open connections, so idle sockets from one device can't use up the app's
 /// file descriptors and lock out real phones.
 const MAX_CONNECTIONS: usize = 128;
 const MAX_CONNECTIONS_PER_ADDRESS: usize = 16;
-/// One machine can use any number of IPv6 addresses in its /64, but phones
-/// on the same home network share one too, so a /64 gets several devices' worth.
+/// Kept for IPv4-mapped peers; the server doesn't accept IPv6.
 const MAX_CONNECTIONS_PER_PREFIX: usize = MAX_CONNECTIONS / 2;
+/// How often a refused connection is written to the log at most.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_REQUESTS_PER_CONNECTION: usize = 200;
 const MAX_KEEP_ALIVE: Duration = Duration::from_secs(120);
-pub const MAX_MESSAGE: usize = 1 << 20;
+/// Largest WebSocket message. Text is capped far lower (see
+/// `session::MAX_TEXT`); this only bounds what a device can make the Mac
+/// buffer before parsing.
+pub const MAX_MESSAGE: usize = 64 * 1024;
 const IDENTITY_CHECK: Duration = Duration::from_secs(60 * 60);
 const IDENTITY_RETRY: Duration = Duration::from_secs(60);
 /// A failed write of the trusted devices is tried again about once a minute.
 const TRUST_RETRY_TICKS: u64 = 12;
+/// Where plain HTTP serves the CA certificate.
+pub const CERTIFICATE_PATH: &str = "/palmlite.crt";
 
-#[derive(Debug, thiserror::Error)]
-pub enum SaveError {
-    #[error("The deck changed on another device. Review your edit and save again.")]
-    Conflict,
-    #[error(transparent)]
-    Deck(#[from] DeckError),
-    #[error("could not save the deck: {0}")]
-    Io(#[from] std::io::Error),
-}
-
-/// Orders deck saves by when they were asked for.
-pub(crate) fn deck_ticket(shared: &Shared) -> u64 {
-    shared.deck_tickets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
-}
-
-pub(crate) fn save_deck(shared: &Shared, deck: Deck) -> Result<(), SaveError> {
-    save_deck_as(shared, deck, deck_ticket(shared))
-}
-
-/// Saves can run on separate threads and get here out of order. One older
-/// than the deck already saved is dropped, as if it had come first.
-pub(crate) fn save_deck_as(shared: &Shared, deck: Deck, ticket: u64) -> Result<(), SaveError> {
-    save_deck_version(shared, deck, ticket, None).map(|_| ())
-}
-
-pub(crate) fn save_deck_version(
-    shared: &Shared,
-    deck: Deck,
-    ticket: u64,
-    revision: Option<u64>,
-) -> Result<u64, SaveError> {
-    deck.validate()?;
-    let mut newest = shared.deck_lock.lock().unwrap_or_else(|p| p.into_inner());
-    let current = shared.state().deck_revision;
-    if revision.is_some_and(|base| base != current) {
-        return Err(SaveError::Conflict);
-    }
-    if ticket < *newest {
-        return if revision.is_some() { Err(SaveError::Conflict) } else { Ok(current) };
-    }
-    if let Some(dir) = shared.data_dir() {
-        store::save(&dir.join("deck.json"), &deck)?;
-    }
-    *newest = ticket;
-    let revision = {
-        let mut state = shared.state();
-        state.deck = deck.clone();
-        state.deck_revision += 1;
-        state.deck_revision
-    };
-    shared.broadcast(ServerMessage::Deck { deck, revision });
-    Ok(revision)
-}
-
-fn bind(port: u16) -> std::io::Result<(TcpListener, Option<TcpListener>)> {
+/// IPv4 only. IPv6 link-local peers can't be told apart by interface once
+/// accepted (Wi-Fi, AirDrop's `awdl0` and VPN tunnels all use `fe80::`), and
+/// the certificate can't name IPv6 addresses. Phones that try IPv6 first for
+/// `name.local` are refused at once and fall back to IPv4.
+fn bind(port: u16) -> std::io::Result<TcpListener> {
     let v4 = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
     v4.set_nonblocking(true)?;
-    let port = v4.local_addr()?.port();
-    // Phones resolving `name.local` often try IPv6 first; listen there too
-    // when possible so connections do not wait for a fallback.
-    let v6 = (|| -> std::io::Result<std::net::TcpListener> {
-        let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
-        socket.set_only_v6(true)?;
-        socket.set_reuse_address(true)?;
-        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
-        socket.listen(128)?;
-        socket.set_nonblocking(true)?;
-        Ok(socket.into())
-    })()
-    .inspect_err(|err| tracing::info!(%err, port, "not listening on IPv6"))
-    .ok();
-    Ok((TcpListener::from_std(v4)?, v6.and_then(|l| TcpListener::from_std(l).ok())))
+    TcpListener::from_std(v4)
 }
 
 pub(crate) async fn start(shared: Arc<Shared>, shutdown: watch::Receiver<bool>) -> std::io::Result<(u16, bool)> {
@@ -131,20 +77,18 @@ pub(crate) async fn start(shared: Arc<Shared>, shutdown: watch::Receiver<bool>) 
             Err(err) => last_err = Some(err),
         }
     }
-    let Some((v4, v6)) = bound else {
+    let Some(listener) = bound else {
         let err = last_err.unwrap_or_else(|| std::io::Error::other("no port available"));
         return Err(std::io::Error::new(err.kind(), format!("could not listen on port {preferred}: {err}")));
     };
-    let port = v4.local_addr()?.port();
+    let port = listener.local_addr()?.port();
     shared.port.store(port, Ordering::Relaxed);
 
     let addresses = lan_addresses();
     let names = identity_names(&shared, &addresses);
     let identity_due = next_identity_check(refresh_identity(&shared, names.clone()).await);
 
-    for listener in std::iter::once(v4).chain(v6) {
-        tokio::spawn(accept_loop(shared.clone(), listener, shutdown.clone()));
-    }
+    tokio::spawn(accept_loop(shared.clone(), listener, shutdown.clone()));
     tokio::spawn(housekeeping(shared.clone(), addresses, names, identity_due, shutdown));
     Ok((port, preferred != 0 && port != preferred))
 }
@@ -207,14 +151,43 @@ async fn housekeeping(
             shared.emit(HostEvent::PairingChanged);
         }
         ticks += 1;
-        if ticks.is_multiple_of(TRUST_RETRY_TICKS) && shared.trust_unsaved() {
+        if ticks.is_multiple_of(TRUST_RETRY_TICKS) {
             let saving = shared.clone();
-            let _ = tokio::task::spawn_blocking(move || saving.save_trust()).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                // A device can pass its 30 days while the Mac stays on.
+                if !saving.prune_trust() && saving.trust_unsaved() {
+                    saving.save_trust();
+                }
+            })
+            .await;
         }
     }
 }
 
+/// Writes refused connections to the log at most once per
+/// [`REFUSAL_LOG_INTERVAL`], with a count, so a stranger opening connections
+/// in a loop can't fill the disk.
+#[derive(Default)]
+pub(crate) struct RefusalLog {
+    logged_at: Option<Instant>,
+    unlogged: u64,
+}
+
+impl RefusalLog {
+    /// Count a refusal. Returns how many to report when a line is due.
+    pub(crate) fn note(&mut self, now: Instant) -> Option<u64> {
+        self.unlogged += 1;
+        let due = self.logged_at.is_none_or(|at| now.duration_since(at) >= REFUSAL_LOG_INTERVAL);
+        if !due {
+            return None;
+        }
+        self.logged_at = Some(now);
+        Some(std::mem::take(&mut self.unlogged))
+    }
+}
+
 async fn accept_loop(shared: Arc<Shared>, listener: TcpListener, mut shutdown: watch::Receiver<bool>) {
+    let mut refusals = RefusalLog::default();
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
@@ -223,6 +196,13 @@ async fn accept_loop(shared: Arc<Shared>, listener: TcpListener, mut shutdown: w
         match accepted {
             Ok((stream, peer)) => {
                 let peer = peer.ip().to_canonical();
+                if !peer_allowed(peer, &local_networks()) {
+                    if let Some(count) = refusals.note(Instant::now()) {
+                        tracing::info!(%peer, count, "refused connections from outside the Mac's networks");
+                    }
+                    drop(stream);
+                    continue;
+                }
                 let Some(slot) = ConnectionSlot::take(&shared, peer) else {
                     tracing::debug!(%peer, "too many connections; refusing");
                     continue;
@@ -255,16 +235,12 @@ pub(crate) struct ConnectionSlot {
 
 impl ConnectionSlot {
     pub(crate) fn take(shared: &Arc<Shared>, peer: IpAddr) -> Option<Self> {
-        // A reverse proxy on this Mac connects from loopback on behalf of
-        // every phone that uses it.
-        let proxy = peer.is_loopback() && shared.config().allow_local_proxy;
         let prefix = auth::throttle_key(peer);
         let mut open = shared.connections.lock().unwrap_or_else(|p| p.into_inner());
         let total: usize = open.values().sum();
         let in_prefix: usize = open.iter().filter(|(a, _)| auth::throttle_key(**a) == prefix).map(|(_, n)| n).sum();
-        let limit = if proxy { MAX_CONNECTIONS / 2 } else { MAX_CONNECTIONS_PER_ADDRESS };
         let mine = open.entry(peer).or_insert(0);
-        if total >= MAX_CONNECTIONS || in_prefix >= MAX_CONNECTIONS_PER_PREFIX || *mine >= limit {
+        if total >= MAX_CONNECTIONS || in_prefix >= MAX_CONNECTIONS_PER_PREFIX || *mine >= MAX_CONNECTIONS_PER_ADDRESS {
             if *mine == 0 {
                 open.remove(&peer);
             }
@@ -313,7 +289,6 @@ async fn connection(shared: Arc<Shared>, stream: TcpStream, peer: IpAddr, shutdo
 pub(crate) struct Request {
     pub method: String,
     pub path: String,
-    pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub http10: bool,
 }
@@ -321,10 +296,6 @@ pub(crate) struct Request {
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
-    }
-
-    fn query(&self, name: &str) -> Option<&str> {
-        self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
     fn header_has_token(&self, name: &str, token: &str) -> bool {
@@ -356,10 +327,6 @@ pub(crate) fn percent_decode(input: &str) -> Option<String> {
                 out.push(value);
                 i += 3;
             }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
             b => {
                 out.push(b);
                 i += 1;
@@ -376,20 +343,12 @@ pub(crate) fn parse_head(head: &[u8]) -> Option<Request> {
     let method = start.next()?.to_string();
     let target = start.next()?;
     let version = start.next()?;
-    if !version.starts_with("HTTP/1.") {
+    if !version.starts_with("HTTP/1.") || start.next().is_some() {
         return None;
     }
-    let (raw_path, raw_query) = target.split_once('?').unwrap_or((target, ""));
-    // `+` is literal in paths; only queries use it for spaces.
-    let path = percent_decode(&raw_path.replace('+', "%2B"))?;
-    let query = raw_query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .filter_map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            Some((percent_decode(k)?, percent_decode(v)?))
-        })
-        .collect();
+    // Nothing PalmLite serves takes a query; it is ignored.
+    let raw_path = target.split_once('?').map_or(target, |(path, _)| path);
+    let path = percent_decode(raw_path)?;
     let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -405,7 +364,7 @@ pub(crate) fn parse_head(head: &[u8]) -> Option<Request> {
             return None;
         }
     }
-    Some(Request { method, path, query, headers, http10: version == "HTTP/1.0" })
+    Some(Request { method, path, headers, http10: version == "HTTP/1.0" })
 }
 
 /// Read one request head. Leftover bytes stay in `buf` for the next request.
@@ -473,7 +432,7 @@ fn reason(status: u16) -> &'static str {
 }
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
-connect-src 'self' ws: wss:; worker-src 'self'; manifest-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+connect-src 'self' wss:; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 async fn write_response<S: AsyncWrite + Unpin>(
     stream: &mut S,
@@ -524,19 +483,22 @@ where
             let _ = write_response(&mut stream, &Response::text(405, "Method not allowed"), false, false).await;
             return;
         }
-        // A body would be read as the next request on this connection, which
-        // could smuggle forwarded headers past a proxy.
+        // A body would be read as the next request on this connection.
         if request.header("transfer-encoding").is_some() || request.header("content-length").is_some_and(|n| n != "0") {
             let _ = write_response(&mut stream, &Response::text(400, "Bad request"), false, false).await;
             return;
         }
-        let client = client(&request, peer, secure, shared.config().allow_local_proxy);
-        let Some(host) = client.host.filter(|host| known_host(&shared, host)) else {
+        let Some(host) = request.header("host").filter(|host| local_host(host)) else {
             let _ = write_response(&mut stream, &Response::text(421, "Unknown host name"), false, false).await;
             return;
         };
-        let (address, secure) = (client.address, client.secure);
         if request.path == "/ws" {
+            if !secure {
+                // Nothing typed may cross the network unencrypted.
+                let response = Response::text(403, "Use the https:// address");
+                let _ = write_response(&mut stream, &response, false, false).await;
+                return;
+            }
             match websocket_accept(&request, host) {
                 Ok(accept) => {
                     let reply = format!(
@@ -549,7 +511,7 @@ where
                         .max_message_size(Some(MAX_MESSAGE))
                         .max_frame_size(Some(MAX_MESSAGE));
                     let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await;
-                    session::run(shared, ws, address, secure, shutdown).await;
+                    session::run(shared, ws, peer, shutdown).await;
                 }
                 Err(response) => {
                     let _ = write_response(&mut stream, &response, false, false).await;
@@ -564,7 +526,7 @@ where
             && served < MAX_REQUESTS_PER_CONNECTION
             && opened.elapsed() < MAX_KEEP_ALIVE
             && open_connections(&shared) < MAX_CONNECTIONS * 3 / 4;
-        let response = route(&shared, &request, secure).await;
+        let response = if secure { route(&shared, &request).await } else { setup_route(&shared, &request, host) };
         if write_response(&mut stream, &response, request.method == "HEAD", keep_alive).await.is_err() || !keep_alive {
             return;
         }
@@ -611,50 +573,10 @@ pub(crate) fn host_name(host: &str) -> String {
     name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
 }
 
-/// Whether the server answers requests for `host`: a local name, or the host
-/// of the custom pairing address the person set on the Mac.
-fn known_host(shared: &Shared, host: &str) -> bool {
-    local_host(host) || crate::host::custom_host_name(&shared.config()).is_some_and(|name| host_name(host) == name)
-}
-
-/// Who a request is really from. When the person allows it, a reverse proxy
-/// on this Mac (Caddy, nginx, a VPN's HTTPS proxy) connects over loopback and
-/// names the phone in `X-Forwarded-*` headers. Browsers can't add those
-/// headers to a WebSocket upgrade or a navigation, so a web page can't fake
-/// them, but other programs on the Mac could, hence the opt-in.
-#[derive(Debug, PartialEq)]
-pub(crate) struct Client<'a> {
-    pub address: IpAddr,
-    pub secure: bool,
-    /// The host name the phone used, for the `Host` and `Origin` checks.
-    pub host: Option<&'a str>,
-}
-
-pub(crate) fn client(request: &Request, peer: IpAddr, secure: bool, allow_proxy: bool) -> Client<'_> {
-    let host = request.header("host");
-    // The last entry is the one added by the proxy that connected to us.
-    let forwarded = (allow_proxy && peer.is_loopback())
-        .then(|| request.header("x-forwarded-for"))
-        .flatten()
-        .and_then(|list| list.rsplit(',').next())
-        .map(str::trim)
-        // Some proxies add the port: `10.0.0.9:51234` or `[fd00::9]:51234`.
-        .and_then(|ip| ip.parse::<IpAddr>().ok().or_else(|| ip.parse::<SocketAddr>().ok().map(|a| a.ip())));
-    let Some(address) = forwarded else {
-        return Client { address: peer, secure, host };
-    };
-    // Last entries here too: a proxy that appends would otherwise let the
-    // phone pick the host used for the Host and Origin checks.
-    let last = |value: &'static str| request.header(value).map(|v| v.rsplit(',').next().unwrap_or(v).trim());
-    Client {
-        address: address.to_canonical(),
-        secure: secure || last("x-forwarded-proto").is_some_and(|proto| proto.eq_ignore_ascii_case("https")),
-        host: last("x-forwarded-host").filter(|h| !h.is_empty()).or(host),
-    }
-}
-
 /// Validate a WebSocket upgrade. Browsers always send `Origin`; requiring it
-/// to match the host stops other web pages from talking to the server.
+/// to be exactly this server's HTTPS address stops other web pages (and the
+/// plain-HTTP setup page) from talking to the server. Only called for TLS
+/// connections.
 fn websocket_accept(request: &Request, host: &str) -> Result<String, Response> {
     if request.method != "GET" {
         return Err(Response::text(405, "Method not allowed"));
@@ -668,73 +590,94 @@ fn websocket_accept(request: &Request, host: &str) -> Result<String, Response> {
     let Some(key) = request.header("sec-websocket-key") else {
         return Err(Response::text(400, "Missing WebSocket key"));
     };
-    if let Some(origin) = request.header("origin") {
-        let origin_host = origin.split_once("://").map(|(_, rest)| rest).unwrap_or(origin);
-        if !origin_host.eq_ignore_ascii_case(host) {
-            return Err(Response::text(403, "Cross-origin connections are not allowed"));
-        }
+    if let Some(origin) = request.header("origin")
+        && !origin.eq_ignore_ascii_case(&format!("https://{host}"))
+    {
+        return Err(Response::text(403, "Cross-origin connections are not allowed"));
     }
     Ok(derive_accept_key(key.as_bytes()))
 }
 
-async fn route(shared: &Arc<Shared>, request: &Request, secure: bool) -> Response {
+async fn route(shared: &Arc<Shared>, request: &Request) -> Response {
     match request.path.as_str() {
         "/api/info" => {
             let config = shared.config();
             let body = serde_json::json!({
                 "name": config.computer_name,
-                "version": config.app_version,
                 "protocol": crate::protocol::PROTOCOL_VERSION,
-                "secure": secure,
+                "secure": true,
             });
             Response::new(200, "application/json", body.to_string().into_bytes()).header("Cache-Control", "no-store")
         }
-        "/api/icon" => icon(shared, request).await,
-        "/cmdpalm.crt" => {
-            let der = shared.tls.read().unwrap_or_else(|p| p.into_inner()).as_ref().map(|id| id.ca_der.clone());
-            match der {
-                Some(der) => Response::new(200, "application/x-x509-ca-cert", der)
-                    .header("Content-Disposition", "attachment; filename=\"CmdPalm.crt\"")
-                    .header("Cache-Control", "no-store"),
-                None => Response::text(404, "HTTPS is not available"),
-            }
-        }
+        CERTIFICATE_PATH => certificate(shared),
         _ => static_file(&shared.config().web_root, request).await,
     }
 }
 
-async fn icon(shared: &Arc<Shared>, request: &Request) -> Response {
-    if !shared.session_key_valid(request.query("k").unwrap_or_default()) {
-        return Response::text(403, "Forbidden");
+fn certificate(shared: &Shared) -> Response {
+    let der = shared.tls.read().unwrap_or_else(|p| p.into_inner()).as_ref().map(|id| id.ca_der.clone());
+    match der {
+        Some(der) => Response::new(200, "application/x-x509-ca-cert", der)
+            .header("Content-Disposition", "attachment; filename=\"PalmLite.crt\"")
+            .header("Cache-Control", "no-store"),
+        None => Response::text(404, "HTTPS is not available"),
     }
-    let Some(id) = request.query("id").filter(|id| !id.is_empty() && id.len() <= 512) else {
-        return Response::text(400, "Missing app");
-    };
-    let requested: u32 = request.query("size").and_then(|s| s.parse().ok()).unwrap_or(128);
-    let size = [64, 128, 256, 512].into_iter().find(|s| *s >= requested).unwrap_or(512);
-    let key = (id.to_string(), size);
-    let cached = shared.icons.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned();
-    let png = match cached {
-        Some(png) => Some(png),
-        None => {
-            let delegate = shared.delegate.clone();
-            let id = id.to_string();
-            let fetched =
-                tokio::task::spawn_blocking(move || delegate.app_icon(id, size)).await.ok().flatten().map(Arc::new);
-            if let Some(png) = &fetched {
-                let mut icons = shared.icons.lock().unwrap_or_else(|p| p.into_inner());
-                if icons.len() >= ICON_CACHE_LIMIT {
-                    icons.clear();
-                }
-                icons.insert(key, png.clone());
-            }
-            fetched
+}
+
+fn escape_html(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '&' => "&amp;".to_string(),
+            '<' => "&lt;".to_string(),
+            '>' => "&gt;".to_string(),
+            '"' => "&quot;".to_string(),
+            '\'' => "&#39;".to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+/// Plain HTTP: the setup page and the certificate, and nothing else.
+fn setup_route(shared: &Shared, request: &Request, host: &str) -> Response {
+    match request.path.as_str() {
+        "/" => {
+            let fingerprint = shared
+                .tls
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|id| id.ca_fingerprint.clone())
+                .unwrap_or_default();
+            Response::new(200, "text/html; charset=utf-8", setup_page(host, &fingerprint).into_bytes())
+                .header("Cache-Control", "no-store")
         }
-    };
-    match png {
-        Some(png) => Response::new(200, "image/png", png).header("Cache-Control", "private, max-age=86400"),
-        None => Response::text(404, "No icon"),
+        CERTIFICATE_PATH => certificate(shared),
+        _ => Response::text(404, "Not found. PalmLite only works over https://"),
     }
+}
+
+/// A static page with no scripts. `host` already passed [`local_host`], so it
+/// holds only letters, digits, dots, dashes, colons and brackets; it is
+/// escaped anyway.
+fn setup_page(host: &str, fingerprint: &str) -> String {
+    let secure = escape_html(&format!("https://{host}/"));
+    let fingerprint = escape_html(fingerprint);
+    format!(
+        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
+<title>PalmLite setup</title>\
+<body style=\"font:17px/1.5 -apple-system,system-ui,sans-serif;max-width:34rem;margin:0 auto;padding:1.5rem;color:#111;background:#fff\">\
+<h1 style=\"font-size:1.5rem\">Set up PalmLite</h1>\
+<p>PalmLite only accepts encrypted connections. Install this Mac's certificate once, then open the secure address.</p>\
+<ol>\
+<li><a href=\"{CERTIFICATE_PATH}\" style=\"font-weight:600\">Download the certificate</a></li>\
+<li><b>iPhone/iPad:</b> Settings &rarr; General &rarr; VPN &amp; Device Management &rarr; install it. \
+Then Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings &rarr; turn on full trust.<br>\
+<b>Android:</b> Settings &rarr; Security &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; CA certificate.</li>\
+<li>Check that the fingerprint shown during install matches the one in PalmLite on the Mac:<br>\
+<code style=\"font-size:.75rem;word-break:break-all\">{fingerprint}</code></li>\
+<li>Scan the pairing QR code on the Mac, or open <code>{secure}</code></li>\
+</ol></body></html>"
+    )
 }
 
 fn content_type(path: &Path) -> &'static str {
@@ -750,7 +693,6 @@ fn content_type(path: &Path) -> &'static str {
         "webp" => "image/webp",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
-        "wasm" => "application/wasm",
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -774,8 +716,8 @@ pub(crate) fn resolve_static(root: &Path, url_path: &str) -> Result<Option<PathB
     Ok(Some(path))
 }
 
-const MISSING_CLIENT: &str = "<!doctype html><meta name=viewport content=\"width=device-width\"><title>CmdPalm</title>\
-<body style=\"font:16px system-ui;padding:2rem\"><h1>CmdPalm</h1><p>The web client is missing from this build. \
+const MISSING_CLIENT: &str = "<!doctype html><meta name=viewport content=\"width=device-width\"><title>PalmLite</title>\
+<body style=\"font:16px system-ui;padding:2rem\"><h1>PalmLite</h1><p>The web client is missing from this build. \
 Run <code>bun run build</code> in <code>web/</code>.</p>";
 
 async fn static_file(root: &str, request: &Request) -> Response {
@@ -829,20 +771,55 @@ mod tests {
 
     #[test]
     fn parses_request_heads() {
-        let request = parse_head(b"GET /api/icon?id=com.apple.Safari&size=128&k=a%2Bb HTTP/1.1\r\nHost: Mac.local:8790\r\nConnection: Upgrade, keep-alive\r\n").unwrap();
-        assert_eq!(request.path, "/api/icon");
-        assert_eq!(request.query("id"), Some("com.apple.Safari"));
-        assert_eq!(request.query("k"), Some("a+b"));
+        let request = parse_head(
+            b"GET /api/info?ignored=1 HTTP/1.1\r\nHost: Mac.local:8790\r\nConnection: Upgrade, keep-alive\r\n",
+        )
+        .unwrap();
+        assert_eq!(request.path, "/api/info");
         assert_eq!(request.header("host"), Some("Mac.local:8790"));
         assert!(request.header_has_token("connection", "upgrade"));
         assert!(request.keep_alive());
         assert!(parse_head(b"GET / SPDY/3\r\n").is_none());
+        assert!(parse_head(b"GET / HTTP/1.1 extra\r\n").is_none());
         assert!(parse_head(b"GET / HTTP/1.1\r\nHost: mac.local\r\nHost: evil.example\r\n").is_none());
         assert!(
             parse_head(b"GET / HTTP/1.1\r\nHost: mac.local\r\nContent-Length: 0\r\ncontent-length: 40\r\n").is_none()
         );
         assert_eq!(percent_decode("%41%2b"), Some("A+".into()));
         assert_eq!(percent_decode("%+1"), None, "a sign is not a hex digit");
+        assert_eq!(percent_decode("%4"), None, "truncated escape");
+        assert_eq!(percent_decode("%ff"), None, "not UTF-8");
+    }
+
+    /// The parser sees every byte a stranger on the network sends before
+    /// authentication, so it must never panic, whatever arrives.
+    #[test]
+    fn the_request_parser_survives_arbitrary_bytes() {
+        // xorshift64*: deterministic, no extra dependency.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let alphabet = b"GET HEAD /ws?#%:\r\n\t\0\xff\xc3\xa9[]Host:Content-Length:Transfer-Encoding: 0123456789abcdef";
+        for _ in 0..20_000 {
+            let len = (next() % 300) as usize;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| {
+                    let r = next();
+                    if r % 4 == 0 { r as u8 } else { alphabet[(r >> 8) as usize % alphabet.len()] }
+                })
+                .collect();
+            let _ = parse_head(&bytes);
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let _ = percent_decode(text);
+                let _ = local_host(text);
+                let _ = host_name(text);
+                let _ = resolve_static(Path::new("/srv/web"), text);
+            }
+        }
     }
 
     #[test]
@@ -859,11 +836,42 @@ mod tests {
     #[test]
     fn websocket_upgrades_require_same_origin() {
         let base = "GET /ws HTTP/1.1\r\nHost: mac.local:8790\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
-        let ok = parse_head(format!("{base}Origin: http://mac.local:8790\r\n").as_bytes()).unwrap();
+        let ok = parse_head(format!("{base}Origin: https://mac.local:8790\r\n").as_bytes()).unwrap();
         assert_eq!(websocket_accept(&ok, "mac.local:8790").unwrap(), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
         let evil = parse_head(format!("{base}Origin: https://evil.example\r\n").as_bytes()).unwrap();
         assert_eq!(websocket_accept(&evil, "mac.local:8790").unwrap_err().status, 403);
         let head = parse_head(base.replacen("GET", "HEAD", 1).as_bytes()).unwrap();
         assert_eq!(websocket_accept(&head, "mac.local:8790").unwrap_err().status, 405);
+    }
+
+    #[test]
+    fn websocket_origins_must_be_the_https_page_itself() {
+        let base = "GET /ws HTTP/1.1\r\nHost: mac.local:8790\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        for bad in ["http://mac.local:8790", "foo://mac.local:8790", "mac.local:8790", "https://mac.local:8791"] {
+            let request = parse_head(format!("{base}Origin: {bad}\r\n").as_bytes()).unwrap();
+            assert_eq!(websocket_accept(&request, "mac.local:8790").unwrap_err().status, 403, "{bad}");
+        }
+        let ok = parse_head(format!("{base}Origin: HTTPS://Mac.local:8790\r\n").as_bytes()).unwrap();
+        assert!(websocket_accept(&ok, "mac.local:8790").is_ok());
+    }
+
+    #[test]
+    fn refused_connections_are_logged_at_most_once_a_minute() {
+        let start = Instant::now();
+        let mut log = RefusalLog::default();
+        assert_eq!(log.note(start), Some(1), "the first one is logged");
+        for i in 1..1000 {
+            assert_eq!(log.note(start + Duration::from_millis(i * 10)), None);
+        }
+        assert_eq!(log.note(start + Duration::from_secs(61)), Some(1000), "then one line with the count");
+        assert_eq!(log.note(start + Duration::from_secs(62)), None);
+    }
+
+    #[test]
+    fn the_setup_page_escapes_what_it_shows() {
+        let page = setup_page("<script>x</script>", "AB:CD");
+        assert!(!page.contains("<script>"));
+        assert!(page.contains("&lt;script&gt;"));
+        assert!(!page.to_ascii_lowercase().contains("<script"), "the page has no scripts at all");
     }
 }

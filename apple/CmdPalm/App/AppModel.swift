@@ -7,7 +7,6 @@ final class AppModel {
 
     let preferences = Preferences()
     let permissions = Permissions()
-    let updater = Updater()
     let loginItem = LoginItem()
     let host: HostController
 
@@ -21,7 +20,6 @@ extension View {
         environment(model.host)
             .environment(model.preferences)
             .environment(model.permissions)
-            .environment(model.updater)
             .environment(model.loginItem)
     }
 }

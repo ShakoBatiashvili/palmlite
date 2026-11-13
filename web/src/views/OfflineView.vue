@@ -44,7 +44,7 @@ function retry() {
 
 const checks = computed(() => [
   { icon: Power, text: `${mac.value} is on and awake` },
-  { icon: AppWindowMac, text: 'CmdPalm is running in its menu bar' },
+  { icon: AppWindowMac, text: 'PalmLite is running in its menu bar' },
   { icon: Wifi, text: `This ${deviceModel()} is on the same Wi-Fi` },
 ])
 </script>
@@ -84,8 +84,8 @@ const checks = computed(() => [
           <p class="mt-2 max-w-xs text-[15px] leading-relaxed text-muted">
             {{
               phoneOnline
-                ? 'It may be asleep, turned off or on another network. CmdPalm connects again by itself as soon as it’s back.'
-                : `Join the Wi-Fi network your Mac is on. CmdPalm connects again by itself once this ${deviceModel()} is back online.`
+                ? 'It may be asleep, turned off or on another network. PalmLite connects again by itself as soon as it’s back.'
+                : `Join the Wi-Fi network your Mac is on. PalmLite connects again by itself once this ${deviceModel()} is back online.`
             }}
           </p>
 

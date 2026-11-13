@@ -1,467 +1,87 @@
-<div align="center">
-
-<img src="web/public/icon.svg" width="112" height="112" alt="CmdPalm app icon" />
-
-# CmdPalm
-
-### Your Mac, in your palm.
-
-Turn your iPhone, iPad or Android phone into a trackpad, keyboard and button
-deck for your Mac.<br />
-**No app to install on the phone. No account. Nothing leaves your network.**
-
-<br />
-
-<a href="https://github.com/rahatsagor/CmdPalm/releases/latest/download/CmdPalm.dmg"><img src="https://img.shields.io/badge/Download_for_Mac-f9813d?style=for-the-badge&logo=apple&logoColor=white" alt="Download for Mac" height="36" /></a>
-&nbsp;
-<a href="https://cmdpalm.app"><img src="https://img.shields.io/badge/Website-1f1f1f?style=for-the-badge&logo=safari&logoColor=white" alt="Website" height="36" /></a>
-&nbsp;
-<a href="https://cmdpalm.app/docs/"><img src="https://img.shields.io/badge/Docs-1f1f1f?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Docs" height="36" /></a>
-
-<br />
-
-[![Latest release](https://img.shields.io/github/v/release/rahatsagor/CmdPalm?style=flat-square&label=release&color=f9813d)](https://github.com/rahatsagor/CmdPalm/releases/latest)
-[![macOS 15+](https://img.shields.io/badge/macOS-15%2B-1f1f1f?style=flat-square&logo=apple)](#requirements)
-[![Apple silicon](https://img.shields.io/badge/Apple%20silicon-native-1f1f1f?style=flat-square)](#requirements)
-[![AGPL-3.0 License](https://img.shields.io/badge/license-AGPL--3.0-1f1f1f?style=flat-square)](LICENSE)
-
-[Using Windows? Meet WinPalm](#using-windows-meet-winpalm)
-
-<br />
-
-<a href="https://cmdpalm.app"><img src="docs/media/hero.webp" width="800" alt="A phone moves the Mac's pointer as a trackpad, types as a keyboard, runs buttons from a deck and types what you say" /></a>
-
-</div>
-
-<br />
-
-<table>
-<tr>
-<td width="33%" align="center" valign="top">
-
-**1. Install on your Mac**<br />
-<sub>It lives in the menu bar.</sub>
-
-</td>
-<td width="33%" align="center" valign="top">
-
-**2. Scan the QR code**<br />
-<sub>Open your phone's camera and scan the QR code.</sub>
-
-</td>
-<td width="33%" align="center" valign="top">
-
-**3. You're in control**<br />
-<sub>Add it to your home screen and it opens like an app.</sub>
-
-</td>
-</tr>
-</table>
-
-## Using Windows? Meet WinPalm.
-
-<table>
-<tr>
-<td width="180" align="center" valign="middle">
-<a href="https://github.com/rahatsagor/WinPalm"><img src="docs/media/winpalm.svg" width="140" height="140" alt="WinPalm app icon" /></a>
-</td>
-<td valign="middle">
-
-<sub>ALSO FROM RS APPLICATION</sub>
-
-### Your PC, in your palm.
-
-**[WinPalm](https://github.com/rahatsagor/WinPalm)** brings the same phone-to-computer idea to Windows, with native Windows input and integrations. Turn your phone into a Windows trackpad, keyboard and shortcut deck.
-
-**[WinPalm on GitHub →](https://github.com/rahatsagor/WinPalm)** · [Website](https://winpalm.rsapplication.com) · [Windows documentation](https://winpalm.rsapplication.com/docs/)
-
-</td>
-</tr>
-</table>
-
-## Everything you need from the couch
-
-<table>
-<tr>
-<td width="50%" valign="top">
-
-<img src="docs/media/trackpad.webp" width="100%" alt="Tapping, scrolling and pinching on the phone moves and zooms on the Mac" />
-
-#### Trackpad
-Tap to click, drag, two-finger scrolling with real momentum, a one-thumb
-scroll strip that keeps going while you hold it, smooth pinch zoom and
-two-finger rotation like a Mac trackpad, and three- and four-finger gestures
-you can assign. The pointer glides smoothly even on busy Wi-Fi.
-
-</td>
-<td width="50%" valign="top">
-
-<img src="docs/media/keyboard.webp" width="100%" alt="Typing on a full Mac keyboard on the phone" />
-
-#### Keyboard
-Shows your Mac's own layout, with sticky modifiers, function and media keys,
-and follows the Mac when you switch input sources. Shortcuts arrive intact
-even on shaky Wi-Fi, and you can hold several keys at once for any
-combination. Sideways keyboard fills an upright phone with the full Mac
-keyboard.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-<img src="docs/media/custom.webp" width="100%" alt="A custom game keyboard with WASD keys" />
-
-#### Custom keyboards
-Only the keys you need, laid out how you like: arrows for slides, WASD for
-games, or your editing shortcuts. Each key stays pressed for as long as you
-touch it.
-Tap Edit and drag the keyboard tabs to put your groups in the order you want.
-
-</td>
-<td valign="top">
-
-<img src="docs/media/deck.webp" width="100%" alt="A grid of buttons on the phone controlling the Mac" />
-
-#### Deck
-A button grid like a Stream Deck: shortcuts, text snippets, apps, websites,
-system actions, Shortcuts automations, mouse clicks and multi-step
-sequences that run in order, shared by all your devices. Shell commands work
-too, once you allow them.
-Tap Edit and drag the page tabs to reorder them across your devices.
-Undo and redo in the Edit toolbar recover accepted edits, including deleted
-buttons and pages. Changes from another device clear this device’s Undo history.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-<img src="docs/media/apps-media.webp" width="100%" alt="Launching a Mac app from its icon on the phone" />
-
-#### Apps and media
-Launch, switch, hide and quit apps with their real icons, including apps on
-an external drive. Play, pause and skip, and set the volume, display
-brightness and keyboard backlight.
-
-</td>
-<td valign="top">
-
-<img src="docs/media/voice.webp" width="100%" alt="Speaking into the phone while the Mac types the words" />
-
-#### Voice
-Talk into your phone and your Mac types what you say. Speech is recognised
-on the Mac itself and never sent to a server.
-
-</td>
-</tr>
-</table>
-
-Pair as many phones and tablets as you like. Each one's settings, custom
-keyboards and gestures are kept on your Mac too, so they survive a cleared
-browser. Use **Copy settings from another device** to choose individual
-settings sections and custom keyboards. Only your selection is added or
-updated; the rest of your setup stays as it is. Deck pages and buttons are
-already shared by all devices paired with the same Mac.
-
-Use **Settings → Back up or restore this device** on the phone to export
-your settings and custom keyboards as a file, or review and restore a saved
-setup. Device backups leave your name and pairing as they are and never
-contain pairing tokens. Export the shared Deck separately from **Settings →
-Deck** on the Mac.
-
-<div align="center">
-
-<a href="https://cmdpalm.app/#film"><img src="docs/media/film.jpg" width="640" alt="Watch the CmdPalm film" /></a>
-
-<sub><a href="https://cmdpalm.app/#film">▶ Watch the 86-second film on cmdpalm.app</a></sub>
-
-</div>
-
-## Made for real life
-
-<table>
-<tr>
-<td width="33%" valign="top">
-
-**Presenting**<br />
-<sub>A custom keyboard with giant ← and → keys, and B for a black screen.
-Walk the stage.</sub>
-
-</td>
-<td width="33%" valign="top">
-
-**Movie night**<br />
-<sub>Play, pause, skip, volume and brightness without leaving the couch.</sub>
-
-</td>
-<td width="33%" valign="top">
-
-**Cooking**<br />
-<sub>Prop the phone on the counter and scroll the recipe with messy hands.</sub>
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-**Gaming**<br />
-<sub>A WASD layout where every key stays pressed for as long as you hold it.</sub>
-
-</td>
-<td valign="top">
-
-**Streaming**<br />
-<sub>Go live, mute the mic and switch scenes from a page on your Deck.</sub>
-
-</td>
-<td valign="top">
-
-**Quick replies**<br />
-<sub>Tap the mic, say it, and your Mac types every word.</sub>
-
-</td>
-</tr>
-</table>
-
-## Private by design
-
-<table>
-<tr>
-<td width="50%" valign="top">
-
-**Local only**<br />
-CmdPalm talks to your phone over your own network. There are no accounts,
-no analytics and no cloud service. The only outside connection is the
-update check.
-
-</td>
-<td width="50%" valign="top">
-
-**Only devices you pair**<br />
-Pairing needs the QR code, the PIN shown on your Mac, or your approval on
-the Mac. You can remove a device at any time.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-**One switch to stop everything**<br />
-Pause in the menu bar stops all input instantly, including text that is
-still being typed and shell commands left running in the background.
-
-</td>
-<td valign="top">
-
-**Encrypted when you want it**<br />
-CmdPalm creates its own certificate for an encrypted connection, and
-nothing you type ever appears in its logs.
-
-</td>
-</tr>
-</table>
-
-Read [SECURITY.md](SECURITY.md) for the full details.
-
-## Requirements
-
-- A Mac with Apple silicon, running macOS 15 Sequoia or later.
-- An iPhone or iPad with iOS 17 or later, or an Android phone, on the same
-  network as the Mac. CmdPalm works in Safari, Chrome, Firefox and Samsung
-  Internet.
-
-## Install
-
-**With Homebrew**
+# PalmLite
+
+Use your phone as a trackpad and keyboard for your Mac, for example to control
+a movie from the couch. No phone app and no account: the phone opens a web
+page served by the Mac, over your own Wi-Fi only.
+
+PalmLite is a **modified version of [CmdPalm](https://github.com/rahatsagor/CmdPalm)**
+by Rahat Sagor, forked from v0.8.0 (commit `f2d757c`) and reduced to the
+trackpad, keyboard and media keys, with fewer risks. Like CmdPalm it is
+licensed under the GNU AGPL v3 (see [LICENSE](LICENSE)). It is built locally
+and not distributed.
+
+## What it does
+
+- **Trackpad:** move, tap to click, right-click, drag, scroll with momentum,
+  pinch and rotate.
+- **Keyboard:** an on-screen Mac keyboard with modifiers and shortcuts, plus
+  typing with the phone's own keyboard (live, or a line at a time).
+- **Media:** play/pause, next/previous, volume slider and mute, brightness.
+
+## What changed from CmdPalm
+
+| | CmdPalm 0.8.0 | PalmLite |
+| --- | --- | --- |
+| Features | Trackpad, keyboard, Stream-Deck-style buttons, shell commands, links, app launcher, Shortcuts, clipboard, voice typing, settings sync, backups | Trackpad, keyboard, media keys |
+| Listening | Whenever the app runs, IPv4 and IPv6 | Only while **Phone control** is on; off at launch, after sleep, and when the network changes; IPv4 only |
+| Who may connect | Anyone who can reach the port | Only devices on the Mac's own subnet |
+| Control channel | HTTP by default, HTTPS optional | HTTPS only; plain HTTP serves just the certificate setup page |
+| Pairing | QR code, 6-digit PIN, or approval prompt | QR code only, new code each time it turns on |
+| Paired devices | Kept until removed | Forgotten after 30 days unused |
+| Screen locked | Input continues | Input pauses until unlocked |
+| Updates | Sparkle auto-update from GitHub | None; build from source |
+| Signing | Self-signed release, Gatekeeper bypass with `xattr` | Built and ad-hoc signed on your Mac |
+| Entitlements | Apple Events, library validation off | None |
+
+[SECURITY.md](SECURITY.md) has the full security model and its limits.
+[docs/LITE-DECISIONS.md](docs/LITE-DECISIONS.md) records why each choice
+was made.
+
+## Build
+
+Needs an Apple silicon Mac with macOS 15 or later, Xcode 27, and:
 
 ```sh
-brew install --cask rahatsagor/tap/cmdpalm
+brew install rust xcodegen
+scripts/fetch-bun.sh      # pinned, checksum-verified Bun in .tools/ (doesn't touch any other Bun)
+scripts/build-app.sh      # → build/Release/PalmLite.app
 ```
 
-**Or download it**
+Copy `build/Release/PalmLite.app` to `/Applications` and open it. It lives in
+the menu bar.
 
-1. Download [CmdPalm.dmg](https://github.com/rahatsagor/CmdPalm/releases/latest/download/CmdPalm.dmg)
-   and drag CmdPalm into Applications.
-2. CmdPalm is free and open source, and it isn't notarized by Apple yet, so
-   macOS asks you to confirm the first time it opens. Run this once in
-   Terminal:
+## First-time setup
 
-   ```sh
-   xattr -dr com.apple.quarantine /Applications/CmdPalm.app
-   ```
+1. Allow PalmLite in **System Settings → Privacy & Security → Accessibility**
+   (needed to move the pointer and type). After every rebuild, macOS asks
+   again: remove the old entry and add the new app.
+2. Turn **Phone control** on in the menu bar.
+3. **Install the certificate (once).** Scan the first QR code with the phone
+   camera and follow the page:
+   - iPhone/iPad: install the downloaded profile in Settings → General → VPN &
+     Device Management, then enable full trust in Settings → General → About →
+     Certificate Trust Settings.
+   - Android: Settings → Security → Encryption & credentials → Install a
+     certificate → CA certificate.
+   - Check that the fingerprint matches the one shown in PalmLite.
+4. **Pair.** Scan the second QR code. Optionally add the page to the home
+   screen.
 
-   Or open CmdPalm, then go to **System Settings → Privacy & Security** and
-   click **Open Anyway**.
-3. Open CmdPalm from Applications. It appears in the menu bar.
+## Everyday use
 
-You only do this once. Updates install from inside the app, and Homebrew
-skips this step for you.
+Turn Phone control on, open PalmLite on the phone, and it reconnects with its
+saved token. Turn it off when you are done. Pause stops all input at once.
 
-## Get started in a minute
-
-The [CmdPalm docs](https://cmdpalm.app/docs/) explain every screen, setting
-and button in detail, from [getting started](https://cmdpalm.app/docs/getting-started/)
-to the [encrypted connection](https://cmdpalm.app/docs/encrypted-connection/)
-and [troubleshooting](https://cmdpalm.app/docs/troubleshooting/).
-
-1. **Allow Accessibility.** macOS requires it for any app that moves the
-   pointer or types. CmdPalm asks on first launch and opens the right page in
-   System Settings.
-2. **Scan the QR code** in the menu bar with your phone's camera. You can
-   also open the address shown under the code and enter the six-digit PIN
-   while the CmdPalm menu is open. CmdPalm remembers the phone, so it
-   reconnects on its own next time.
-3. **Add it to your home screen** for a full-screen app:
-   - **iPhone and iPad:** Share → Add to Home Screen.
-   - **Android:** Chrome installs web apps only over an encrypted connection.
-     Set it up from **Settings → Phone Setup → Encrypted Connection** on the
-     Mac, then install CmdPalm from Chrome's menu. Without it, Chrome can add
-     a shortcut that opens in a browser tab.
-
-> [!TIP]
-> If scanning the QR code on an Android phone doesn't open CmdPalm, set
-> **QR link uses** to **IP Address** under the QR code. Some Android phones
-> can't open `.local` names.
-
-### Voice typing
-
-Browsers allow the microphone only over an encrypted connection. Open
-**Settings → Phone Setup → Encrypted Connection** on the Mac, install the
-certificate on your phone as shown, then pair with the **Encrypted link**.
-Without it, everything else works, and you can still dictate with the
-microphone button on your phone's keyboard.
-
-Your Mac recognises the speech itself, so voice typing needs on-device
-recognition for your language. If CmdPalm says it isn't available, turn on
-Dictation in **System Settings → Keyboard** so macOS downloads it, or pick
-another language.
-
-## Gestures
-
-| On the trackpad | Does |
-| --- | --- |
-| Tap | Click |
-| Two-finger tap | Right-click |
-| Touch and hold, then move | Drag |
-| Tap, then touch again and move | Drag |
-| Two-finger move | Scroll |
-| Drag the scroll strip on the edge | Scroll; hold the short strip at the top or bottom to keep going |
-| Pinch | Zoom smoothly, as on a Mac trackpad (or ⌘+ and ⌘−) |
-| Turn two fingers | Rotate photos, maps and PDFs |
-| Two-finger double-tap | Smart zoom (turn it on in settings) |
-| Three-finger swipe up / down | Mission Control / App Exposé |
-| Three-finger swipe left / right | Switch spaces |
-| Three-finger tap | Middle click |
-| Three-finger move | Drag (turn it on in settings; three-finger swipes then turn off) |
-| Four-finger swipe up / down | Apps (Launchpad on macOS 15) / Show Desktop |
-| Thumb and three fingers pinch / spread | Apps / Show Desktop |
-
-The scroll strip can be short, long or hidden under **Scrolling & zoom** in
-the phone's settings. It can also be wider, and sit right at the screen
-edge so a finger sliding along the side of the phone scrolls. Every gesture can be changed in the phone's settings. Turn on **Show advanced
-settings** for pointer acceleration, gesture mapping and text options.
-
-**Modifiers** work three ways: tap for the next key only, double-tap to lock,
-or hold while you press another key or click. The hand button in the top bar
-lets go of every held key and button at once.
-
-## Troubleshooting
-
-<details>
-<summary><strong>The phone can't reach the Mac</strong></summary>
-<br />
-
-Both need to be on the same network. Guest networks and some office or hotel
-Wi-Fi block devices from talking to each other. If scanning the QR code
-doesn't open CmdPalm, set **QR link uses** to **IP Address** under the QR code.
-Check that the macOS firewall allows incoming connections for CmdPalm.
-
-</details>
-
-<details>
-<summary><strong>The pointer stopped moving after an update</strong></summary>
-<br />
-
-macOS ties the Accessibility permission to the app's signature. If CmdPalm is
-listed and switched on but nothing happens, select it in **System Settings →
-Privacy & Security → Accessibility**, remove it with the – button, then add it
-again.
-
-</details>
-
-<details>
-<summary><strong>Keys type the wrong characters</strong></summary>
-<br />
-
-CmdPalm follows the Mac's current input source. For apps that ignore typed
-text, such as games, virtual machines and remote desktops, set **Send text
-as** to **Key presses** in the phone's advanced settings and turn **Live**
-off in the typing panel. Live typing always sends characters.
-
-</details>
-
-<details>
-<summary><strong>Using a VPN, your own DNS name or a reverse proxy</strong></summary>
-<br />
-
-Most people never need this. If you connect your devices some other way,
-CmdPalm can go along with it:
-
-- **A VPN or mesh network** (WireGuard, Tailscale, ZeroTier and the like):
-  in **Settings → Phone Setup**, set **Address in the QR code** to
-  **Custom** and pick the Mac's VPN address from the menu next to the field.
-- **A name from your own DNS**, such as `studio.home.arpa`: type it in
-  **Custom**. CmdPalm accepts connections that use that name.
-- **A reverse proxy on the Mac** (Caddy, nginx, or a VPN's HTTPS sharing):
-  point it at `http://localhost:8790`, type its `https://` address in
-  **Custom**, and turn on **Accept connections through a proxy on this Mac**
-  under **Settings → Advanced**. The phone then gets an encrypted connection
-  from the proxy's certificate.
-
-Each address is a separate site to the phone's browser, so pair once for
-each address you use.
-
-</details>
-
-<details>
-<summary><strong>Something else</strong></summary>
-<br />
-
-The [troubleshooting docs](https://cmdpalm.app/docs/troubleshooting/) cover
-more problems. Logs are in `~/Library/Logs/CmdPalm`, and they never contain
-what you type.
-Please include them when you
-[open an issue](https://github.com/rahatsagor/CmdPalm/issues/new/choose).
-
-</details>
-
-## Build from source
-
-You need Xcode, Rust, [Bun](https://bun.sh) and
-[XcodeGen](https://github.com/yonaskolb/XcodeGen).
+## Development
 
 ```sh
-brew install xcodegen
-scripts/build-app.sh          # build/Release/CmdPalm.app
+CC=/usr/bin/cc cargo test --locked -p cmdpalm-core          # Rust core
+(cd web && PATH="$PWD/../.tools/bin:$PATH" bun install --frozen-lockfile --ignore-scripts \
+  && bun run test && bun run lint && bun run build)         # phone client
+(cd apple && xcodegen generate) && CMDPALM_SKIP_WEB=1 xcodebuild test \
+  -project apple/CmdPalm.xcodeproj -scheme CmdPalm -destination "platform=macOS,arch=arm64"
 ```
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers the project layout and development
-workflow. Bug reports and ideas are welcome as
-[issues](https://github.com/rahatsagor/CmdPalm/issues); the project does not
-accept pull requests.
-
-## License
-
-© 2026 CmdPalm. Free and open source under the
-[GNU Affero General Public License v3.0](LICENSE). You may use, study, share
-and modify CmdPalm, but anything you distribute or offer to others that is
-based on it must be released under the same license, with its full source
-code.
-
-<div align="center">
-<br />
-<a href="https://cmdpalm.app"><img src="web/public/icon.svg" width="40" height="40" alt="" /></a>
-<br />
-<a href="https://cmdpalm.app"><strong>cmdpalm.app</strong></a>
-</div>
+The wire protocol is in [docs/PROTOCOL.md](docs/PROTOCOL.md). Internal names
+(crate `cmdpalm-core`, Xcode project `CmdPalm`) are kept from upstream to keep
+the diff against v0.8.0 readable: `git diff v0.8.0` shows every change.

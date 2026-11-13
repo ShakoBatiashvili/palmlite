@@ -1,11 +1,11 @@
-// After a CmdPalm update on the Mac, an open page still refers to the previous
+// After a PalmLite update on the Mac, an open page still refers to the previous
 // build's lazily loaded files, which the Mac no longer serves. Reloading picks
 // up the new build; the guards keep a broken setup from reloading in a loop.
 
 import { defineAsyncComponent, type Component } from 'vue'
 
-const KEY = 'cmdpalm.reloadedAt'
-const VERSION_KEY = 'cmdpalm.reloadedFor'
+const KEY = 'palmlite.reloadedAt'
+const VERSION_KEY = 'palmlite.reloadedFor'
 const MIN_GAP_MS = 10_000
 
 export function reloadForUpdate(): boolean {
@@ -19,7 +19,7 @@ export function reloadForUpdate(): boolean {
   return true
 }
 
-/** Reload once per Mac version when the Mac runs a different CmdPalm than this page. */
+/** Reload once per Mac version when the Mac runs a different PalmLite than this page. */
 export function checkHostVersion(version: string) {
   if (!version || version === __APP_VERSION__) return
   try {

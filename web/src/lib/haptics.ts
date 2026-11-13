@@ -111,7 +111,7 @@ function scriptedToggle(): HTMLLabelElement {
   const input = document.createElement('input')
   input.type = 'checkbox'
   input.setAttribute('switch', '')
-  input.id = 'cmdpalm-haptic'
+  input.id = 'palmlite-haptic'
   input.tabIndex = -1
   input.style.all = 'initial'
   input.style.appearance = 'auto'

@@ -1,39 +1,50 @@
-# Wire protocol
+# Wire protocol (PalmLite)
 
 The phone app and the Mac talk over one WebSocket. This page describes
-protocol version **1**. The definitions live in
+protocol version **2**, the PalmLite subset of CmdPalm's protocol 1: trackpad,
+keyboard and media control only. The definitions live in
 [`core/src/protocol.rs`](../core/src/protocol.rs) and are mirrored in
 [`web/src/lib/protocol.ts`](../web/src/lib/protocol.ts).
 
+Anything outside this subset (deck actions, shell commands, links, apps,
+Shortcuts, system actions, clipboard, voice, settings sync, PIN or approval
+pairing, paste mode, audio frames) does not parse. The Mac ignores such a
+message before any code acts on it.
+
 ## Transport
 
-The Mac listens on one TCP port (8790 by default, or the next free port if
-that one is taken). The same port serves plain HTTP and TLS; the server looks
-at the first byte of each connection to tell them apart.
+The Mac listens on one IPv4 TCP port (8790 by default, or the next free port
+if that one is taken), and only while **Phone control** is on in the menu
+bar. IPv6 is not served. Connections from outside the subnets of the Mac's own
+non-VPN interfaces are closed before a byte is read; loopback is allowed. The
+same port speaks TLS and plain HTTP; the server looks at the first byte to
+tell them apart.
+
+**HTTPS** (the app):
 
 | Path | Purpose |
 | --- | --- |
 | `/` and other paths | The phone app (static files). |
-| `/ws` | The WebSocket. The `Origin` header, when present, must match `Host` (see below for proxies). |
-| `/api/info` | `{"name", "version", "protocol", "secure"}`. No authentication. |
-| `/api/icon?id=<bundle id>&size=<px>&k=<session key>` | App icon as PNG, 64 to 512 px. Needs the `sessionKey` from `welcome`. |
-| `/cmdpalm.crt` | The Mac's certificate authority (DER), for installing on the phone. |
+| `/ws` | The WebSocket. The `Origin` header, when present, must be exactly `https://` plus the `Host` value. |
+| `/api/info` | `{"name", "protocol", "secure"}`. No authentication. |
+| `/palmlite.crt` | The Mac's certificate authority (DER). |
 
-Only `GET` and `HEAD` without a body are accepted, and `/ws` needs `GET`. The `Host` header must be present and be
-an IP address, `localhost`, a single-label name, a name under `.local`,
-`.home.arpa` or `.internal`, or the host of the custom pairing address set on
-the Mac. Anything else gets `421`,
-so a website can't reach the server through DNS rebinding. Messages are
-limited to 1 MiB.
+**Plain HTTP** (first-time setup only):
 
-When **Accept connections through a proxy on this Mac** is on, a reverse
-proxy on the Mac itself may connect over loopback. For loopback connections
-with `X-Forwarded-For`, the server
-takes the client address from its last entry (with or without a port), treats `X-Forwarded-Proto:
-https` as encrypted, and checks `X-Forwarded-Host` (or `Host`) in place of
-`Host`, including for the WebSocket `Origin` check. The forwarded headers are
-ignored otherwise, and always on connections from other machines. The app must
-be served from `/`.
+| Path | Purpose |
+| --- | --- |
+| `/` | A static page, without scripts, explaining how to install the certificate and showing its SHA-256 fingerprint. |
+| `/palmlite.crt` | The certificate authority (DER). |
+| `/ws` | `403`. The control channel never runs unencrypted. |
+| anything else | `404`. |
+
+Only `GET` and `HEAD` without a body are accepted. The `Host` header must be
+present and be an IP address, `localhost`, a single-label name, or a name
+under `.local`, `.home.arpa` or `.internal`; anything else gets `421`, so a
+website can't reach the server through DNS rebinding. `X-Forwarded-*` headers
+are never believed. WebSocket messages are limited to 64 KiB; a larger one
+closes the connection. The request head, the TLS handshake and the first
+WebSocket message each have 5 seconds.
 
 Text frames carry JSON objects with a `t` field naming the message type.
 Field names are camelCase. Pointer data uses binary frames.
@@ -42,22 +53,20 @@ Field names are camelCase. Pointer data uses binary frames.
 
 ```text
 phone                          Mac
-  │ hello ───────────────────▶ │
-  │                            │  checks token / code / PIN,
-  │ ◀─────────────── pending   │  or asks the person at the Mac
+  │ hello ───────────────────▶ │  checks the token or the QR code
   │ ◀── welcome  (or denied)   │
   │ ping ──▶  ◀── pong         │  every 2 s
-  │ input, actions ──▶         │
+  │ input ──▶                  │
   │ ◀── state updates          │
   │ ◀── bye                    │  disconnected, removed, shutting down
 ```
 
-The first message must be `hello`, within 10 seconds:
+The first message must be `hello`, within 5 seconds:
 
 ```json
 {
   "t": "hello",
-  "v": 1,
+  "v": 2,
   "device": { "id": "uuid", "name": "Living room iPhone", "model": "iPhone" },
   "auth": { "method": "token", "token": "…" },
   "remember": true
@@ -65,17 +74,15 @@ The first message must be `hello`, within 10 seconds:
 ```
 
 `device.id` is a stable random ID of up to 128 printable ASCII characters
-without spaces; the phone app uses a UUID. Other IDs are `denied` as
-`incompatible`.
+without spaces. A different `v` or an invalid ID is `denied` as `incompatible`.
 
-`auth.method` is one of:
-
-| Method | Fields | Meaning |
+| `auth.method` | Fields | Meaning |
 | --- | --- | --- |
 | `token` | `token` | Reconnect with the token issued at pairing. |
-| `pair` | `code` | The single-use code from the QR link (`/#pair=<code>`). |
-| `pin` | `pin` | The six-digit PIN shown on the Mac. It works only while the Mac shows it, and for three minutes after. |
-| `approve` | | Ask the person at the Mac to accept. The Mac replies `pending` and waits up to two minutes. |
+| `pair` | `code` | The single-use code from the QR link (`https://…/#pair=<code>`): 144 random bits, replaced after each use, each time Phone control turns on, and every 10 minutes of awake time. |
+
+The Mac stores only a SHA-256 hash of each token, bound to the device ID. A
+device that hasn't connected for 30 days is forgotten and must pair again.
 
 On success the Mac sends `welcome`:
 
@@ -83,155 +90,67 @@ On success the Mac sends `welcome`:
 | --- | --- |
 | `v` | Protocol version. |
 | `host` | `{name, version, os}`. |
-| `sessionKey` | Short-lived key for `/api/icon`. |
-| `token` | Present after a new pairing with `remember: true`. Store it and use it for `token` auth. |
-| `features` | `{voice, shell, secure, permission}`: voice typing available, shell commands allowed, connection is TLS, Mac has Accessibility permission. |
-| `deck` | The current deck (see below). |
-| `deckRevision` | The revision of the current deck during this host run. Missing on older hosts. Send it with `deckSave` to avoid overwriting newer changes. |
+| `token` | Present after a new pairing with `remember: true`. |
+| `features` | `{secure, permission}`: the connection is TLS (always true), and the Mac has Accessibility permission. |
 | `layout` | The Mac's keyboard layout, if known. |
 | `volume` | `{value: 0–1, muted}`, if the output device has a volume control. |
-| `capsLock` | Whether Caps Lock is on. Missing from Macs that don't report it. |
+| `capsLock` | Whether Caps Lock is on. |
 | `paused` | Input is paused on the Mac. |
-| `settings` | `{settings, updatedAt}`: the settings this device saved with `settingsSave`, if the Mac has any (see [Phone settings](#phone-settings)). |
 
 Otherwise the Mac sends `denied` and closes the connection:
 
 | `reason` | Meaning |
 | --- | --- |
-| `unknown` | The token is unknown or was revoked. Pair again. |
-| `wrongPin` | The PIN is wrong, or it changed since the phone saw it. |
-| `pinClosed` | The PIN isn't shown on the Mac right now. Open the CmdPalm menu on the Mac and try again. Not counted as a wrong attempt. |
+| `unknown` | The token is unknown, expired or was revoked. Pair again. |
 | `expiredCode` | The QR code is wrong, expired or already used. |
-| `rejected` | The person at the Mac declined or didn't answer in time, or this pairing method is turned off. |
-| `blocked` | Too many wrong PINs, or too many approval requests declined, unanswered or abandoned. `retryAfter` gives seconds to wait. |
-| `busy` | Too many approval requests are already waiting. |
 | `incompatible` | Unsupported protocol version or invalid device info. |
 
 The phone sends `ping` (`{"t":"ping","id":n}`) every two seconds and the Mac
 answers `pong` with the same `id`. A connection silent for 8 seconds is
-treated as gone, and everything that device was holding (keys, buttons) is
-released. Before that, a held key stops repeating after 3 seconds without any
-message, and held keys and buttons are released after 6.
+treated as gone, and everything that device was holding is released.
 
 ## Phone → Mac
 
-### Input
-
 Key codes are macOS virtual key codes (ANSI positions, `kVK_*`). Modifiers are
-a bitmask:
-
-| Bit | Modifier |
-| --- | --- |
-| 1 | Command |
-| 2 | Shift |
-| 4 | Option |
-| 8 | Control |
-| 16 | Fn |
-| 256 | Right Command |
-| 512 | Right Shift |
-| 1024 | Right Option |
-| 2048 | Right Control |
-
-A plain modifier bit is satisfied by either side's key when one is already
-held, and otherwise presses the left key. A right-side bit presses that exact
-key, for apps that tell the two apart, such as a hyper key on right ⌘. Deck
-actions use the plain bits only. The Mac ignores a message with any other bit.
+a bitmask: 1 Command, 2 Shift, 4 Option, 8 Control, 16 Fn, 256 Right Command,
+512 Right Shift, 1024 Right Option, 2048 Right Control. The Mac ignores a
+message with any other bit.
 
 | Message | Fields | Meaning |
 | --- | --- | --- |
-| `key` | `code`, `down`, `mods`, `repeat` (default true) | Press or release a key. `mods` are held only around this key. The Mac repeats held keys at its own repeat rate unless `repeat` is false. |
-| `tap` | `code`, `mods` | Press and release as one combo. Use this for shortcuts so a lost packet can't leave a modifier stuck. |
+| `key` | `code`, `down`, `mods`, `repeat` (default true) | Press or release a key. |
+| `tap` | `code`, `mods` | Press and release as one combo. |
 | `button` | `button`, `op`, `mods` | Mouse button `left`, `right`, `middle`, `back` or `forward`; `op` is `down`, `up` or `click`. |
 | `media` | `key`, `op` | `volumeUp`, `volumeDown`, `mute`, `brightnessUp`, `brightnessDown`, `playPause`, `next`, `previous`, `fastForward`, `rewind`, `illuminationUp`, `illuminationDown`, `illuminationToggle`. |
-| `text` | `text`, `mode` | Type text, up to 64 KiB; longer text gets a `notice` with code `tooLong`. `mode` is `unicode` (default), `keystrokes` (real key presses through the Mac's layout) or `paste`. |
-| `edit` | `delete`, `insert` | Delete characters before the caret (at most 4 096), then type `insert` (up to 64 KiB; longer gets a `notice` with code `tooLong`). Used for live typing and autocorrect. |
+| `text` | `text`, `mode` | Type up to 4 KiB of text; longer gets a `notice` with code `tooLong`. While 16 KiB of earlier text is still waiting to be typed, more gets a `notice` with code `busy`. `mode` is `unicode` (default) or `keystrokes`. |
+| `edit` | `delete`, `insert` | Delete up to 4 096 characters before the caret, then type `insert` (up to 4 KiB). Counts toward the 16 KiB waiting limit like `text`. Used for live typing. |
+| `volume` | `value?`, `muted?` | Set the output volume (clamped to 0–1) or mute. |
 | `release` | | Release everything this device holds. |
 
 ### Binary frames
 
-Little-endian. The first byte is the type.
+Little-endian. The first byte is the type. Non-finite floats are ignored.
 
 | Byte | Layout | Meaning |
 | --- | --- | --- |
 | `0x01` | `dx: f32, dy: f32` | Move the pointer by this many points. |
-| `0x02` | `phase: u8, dx: f32, dy: f32` | Scroll by pixels. Phases: 0 none (a plain wheel step), 1 began, 2 changed, 4 ended, 8 cancelled. A new `began` ends a gesture still in progress. |
-| `0x03` | `vx: f32, vy: f32` | Fingers lifted while scrolling at this velocity (px/s). The Mac continues with momentum. |
+| `0x02` | `phase: u8, dx: f32, dy: f32` | Scroll by pixels. Phases: 0 none, 1 began, 2 changed, 4 ended, 8 cancelled. |
+| `0x03` | `vx: f32, vy: f32` | Fingers lifted while scrolling at this velocity (px/s); momentum follows. |
 | `0x04` | | A finger touched the surface; stops momentum. |
-| `0x05` | `kind: u8, phase: u8, value: f32` | A trackpad gesture for apps to handle. Kinds: 1 zoom (`value` is the change in magnification, as a fraction), 2 rotate (degrees, counterclockwise), 3 smart zoom (phase and value unused). Phases as for scrolling; zoom and rotation can run at once, and the Mac ends one that stops getting updates for a second. |
-| `0x10` | `pcm: i16…` | Microphone audio for voice typing: 16 kHz, mono. |
-
-### Actions
-
-`{"t":"action","action":{…},"id":n}` runs an action. If `id` is given, the Mac
-answers with `actionResult` (`{id, ok, message?}`). A failed action without an
-`id` still gets an `actionResult`, with no `id`, and so does an action the Mac
-can't read. Actions are the same objects deck buttons store, tagged by `kind`:
-
-| `kind` | Fields |
-| --- | --- |
-| `keys` | `code`, `mods`, `char` (optional letter, so the shortcut follows the key with that label on non-QWERTY layouts) |
-| `text` | `text`, `enter` |
-| `media` | `key` |
-| `app` | `id` (bundle identifier), `op`: `open`, `toggle`, `hide`, `quit` |
-| `url` | `url`, with surrounding spaces ignored. `javascript:` and `data:` are refused. `file:` and links that open a terminal or a file server (`ssh:`, `telnet:`, `x-man-page:`, `smb:`, `cifs:`, `afp:`, `nfs:`, `ftp:`) only work while shell commands are allowed |
-| `system` | `name`, e.g. `missionControl`, `launchpad`, `lockScreen`, `screenshotArea`; see `SystemAction` |
-| `shortcut` | `name` of a macOS Shortcuts automation |
-| `shell` | `command`; refused unless allowed on the Mac. Pausing input, or turning shell commands off, stops commands that are still running. |
-| `mouse` | `button`, `clicks` |
-| `delay` | `ms`, up to 10 000 |
-| `sequence` | `steps`: up to 64 actions, nested at most 3 deep |
-
-### Other requests
-
-| Message | Fields | Reply |
-| --- | --- | --- |
-| `apps` | | `apps` |
-| `appAction` | `id`, `op` | `appsChanged` once the app responds |
-| `deckSave` | `deck`, optional `id` and `revision` | `deck` to every device after persistence succeeds. With `id`, also returns `deckSaved` with that ID, success and revision. A stale `revision` is rejected. Without `id`, failures use a `notice` with code `deck`. |
-| `volume` | `value?`, `muted?` | `volume` |
-| `clipboardSet` | `text`, up to 64 KiB | a `notice` with code `tooLong` if it is longer |
-| `clipboardGet` | | `clipboard`, cut to 64 KiB (UTF-8) |
-| `voiceStart` | `locale?`, optional `id` unique to this dictation | `voice` updates with the same `id` |
-| `voiceStop` | `cancel`, optional `id` | final `voice` update when not cancelled; a stale ID cannot stop a newer dictation |
-| `settingsSave` | `settings`, `updatedAt` | none; a `notice` with code `settings` on failure |
-| `settingsList` | | `settingsList` |
-| `settingsCopy` | `from` (device ID), optional `id` (request ID) | `settings` with the same `id` if supplied, or a `notice` with code `settings` |
+| `0x05` | `kind: u8, phase: u8, value: f32` | Gesture: 1 zoom, 2 rotate, 3 smart zoom. |
 
 ## Mac → phone
 
 | Message | Fields | Sent when |
 | --- | --- | --- |
-| `apps` | `apps: [{id, name, running, active, hidden}]` | Answer to `apps`. |
-| `appsChanged` | | Apps launched, quit, hid or changed focus. Request `apps` again if the list is visible. |
-| `deck` | `deck`, `revision` | The deck changed. Revisions are present on updated hosts. |
-| `deckSaved` | `id`, `ok`, `revision`, `message?` | Answer to a `deckSave` with an ID, after persistence succeeds or the save is refused. Keep the edit’s draft until this reply. |
 | `layout` | `layout` | The Mac's input source changed. |
 | `volume` | `value`, `muted` | Output volume changed. |
-| `volumeUnavailable` | | The output device has no volume control (HDMI, for example). |
-| `paused` | `paused` | Input was paused or resumed on the Mac. While paused, the Mac ignores input and refuses actions, text, clipboard and voice: `action` gets a failed `actionResult`, `voiceStart` gets `voice` with `unavailable`, and the others get a `notice` with code `paused`. Live typing (`edit`) is ignored like other input. Saving the deck and phone settings still works. |
-| `capsLock` | `on` | Caps Lock turned on or off, from the Mac's own keyboard or a phone. Text typed as key presses turns it off for its letters and back on afterwards, without this message. |
-| `features` | `features` | Permissions or settings changed. |
-| `notice` | `level`, `code`, `message` | Something the person should know, e.g. `secureInput` when a password field blocks typing. |
-| `clipboard` | `text` | Answer to `clipboardGet`. |
-| `voice` | `id?`, `state`, `text?`, `final`, `message?` | Voice typing: `listening`, `stopped`, `unavailable` or `error`. The ID identifies the dictation that produced this reply, including late final text. |
-| `actionResult` | `id?`, `ok`, `message?` | Answer to an `action` with an `id`, or a failed action without one. |
-| `settingsList` | `devices: [{id, name, model, updatedAt}]` | Answer to `settingsList`: other paired devices with saved settings, newest first. |
-| `settings` | `settings`, `updatedAt`, optional `id` | Answer to `settingsCopy`: that device's saved settings, with the request ID echoed if supplied. |
-| `bye` | `reason`, `reconnect?` | The Mac is closing the connection, with a message to show. `reconnect: true` means the Mac stopped or restarted its server and the phone may reconnect with its token on its own; otherwise (disconnected or removed on the Mac, protocol errors) it waits for the person to reconnect. |
-
-### Save and dictation lifetimes
-
-The optional Deck revisions, save IDs and voice IDs extend protocol 1 without
-changing older requests. Updated clients wait for `deckSaved`; for an older
-host without revisions, they accept an echo of the requested deck instead.
-Only revision-aware saves detect conflicts. Undo history belongs to this
-connection and is discarded after a remote edit or reconnect.
-
-Pausing control or disabling voice cancels active recognition and invalidates
-queued starts and late recognition results. Audio from the cancelled stream
-is refused even after control resumes; the phone must send a new `voiceStart`.
-Clients must release microphone tracks when paused, disconnected or voice is
-disabled. Tagged replies from earlier dictations cannot end the active one.
+| `volumeUnavailable` | | The output device has no volume control. |
+| `paused` | `paused` | Input was paused or resumed on the Mac, by hand or because the screen locked. While paused, input is ignored and `text` gets a `notice` with code `paused`. |
+| `capsLock` | `on` | Caps Lock turned on or off. |
+| `features` | `features` | Accessibility permission changed. |
+| `notice` | `level`, `code`, `message` | E.g. `secureInput` when a password field blocks typing, `tooLong`, `busy`, `paused`, `permission`. |
+| `bye` | `reason`, `reconnect?` | The Mac is closing the connection. `reconnect: true` means the server only stopped or restarted. |
 
 ### Keyboard layout
 
@@ -245,74 +164,4 @@ disabled. Tagged replies from earlier dictations cannot end the active one.
 ```
 
 `dead` is a bitmask of levels that start a dead-key sequence (bit 0 base,
-1 shift, 2 option, 3 option-shift). Their labels are for display only, and the
-Mac never uses them to type a character.
-
-## Deck
-
-```json
-{
-  "version": 1,
-  "pages": [
-    {
-      "id": "main",
-      "name": "Main",
-      "columns": 4,
-      "tiles": [
-        {
-          "id": "t1",
-          "label": "Screenshot",
-          "icon": { "kind": "symbol", "name": "camera" },
-          "color": "#3b82f6",
-          "action": { "kind": "system", "name": "screenshotArea" }
-        }
-      ]
-    }
-  ]
-}
-```
-
-Limits: 1 to 24 pages, 1 to 8 columns and up to 64 tiles per page,
-80-character labels, IDs of up to 128 bytes, and 4 096 bytes (UTF-8) of text,
-URL or shell command per action. App IDs and shortcut names are limited to
-512 bytes, a `keys` action's `char` to 16 bytes, an emoji icon to 64 bytes
-and a symbol name to 128. `color` is `#rgb`, `#rgba`, `#rrggbb` or
-`#rrggbbaa`. The Mac rejects a deck that breaks these limits, and the sender
-gets a `notice` explaining why.
-
-## Phone settings
-
-Each remembered device can keep its own settings on the Mac, so they survive
-a cleared browser and can be copied to another device. The phone's own
-storage stays the source of truth; the Mac stores the object as it is.
-
-```json
-{ "t": "settingsSave", "settings": { "version": 1, "settings": { "theme": "dark" }, "keyboards": [] }, "updatedAt": 1750000000000 }
-```
-
-- `settings` must be a JSON object of at most 128 KiB. Its contents are up to
-  the phone; the phone app sends `{version, settings, keyboards}` and leaves
-  out per-device values such as the device name.
-- `updatedAt` is when the person last changed a setting, in milliseconds since
-  1970. The Mac keeps a save only if it is not older than the copy it has.
-- Only devices paired with `remember: true` are stored; for others,
-  `settingsSave` is ignored. There is no reply on success.
-- `welcome` carries the saved copy as `settings: {settings, updatedAt}`. The
-  phone applies it when it is newer than its own settings and otherwise sends
-  `settingsSave`.
-- `settingsList` lists the other paired devices that have saved settings.
-  `settingsCopy` with one of their `id`s answers with
-  `{"t":"settings","settings":{…},"updatedAt":n}`. An optional numeric `id`
-  is echoed in the reply so the phone can ignore a delayed answer to an older
-  request. Reading this snapshot changes nothing on either device.
-- The phone previews the available settings sections and custom keyboards.
-  On confirmation it applies only checked sections, preserving preferences
-  missing from older snapshots. Selected keyboards update matching IDs in
-  place or are appended; other keyboards, their order, and the active keyboard
-  are preserved. The resulting setup is saved as this device's own with a new
-  `updatedAt`. Selections exceeding keyboard or backup-size limits are rejected
-  before any changes are applied.
-- Deck pages and buttons are shared by the Mac, rather than stored in each
-  device's settings. Only the device's Deck button size needs copying.
-
-These messages are allowed while input is paused.
+1 shift, 2 option, 3 option-shift); their labels are for display only.

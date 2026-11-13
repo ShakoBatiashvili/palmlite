@@ -16,7 +16,7 @@ let releasedTimer: ReturnType<typeof setTimeout> | undefined
 
 export function explainPermission() {
   notify(
-    'CmdPalm needs Accessibility permission to control the Mac. On the Mac, turn on CmdPalm in System Settings → Privacy & Security → Accessibility.',
+    'PalmLite needs Accessibility permission to control the Mac. On the Mac, turn on PalmLite in System Settings → Privacy & Security → Accessibility.',
     'warning',
     'permission',
   )
