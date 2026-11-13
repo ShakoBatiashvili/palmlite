@@ -259,3 +259,13 @@ import Testing
         #expect(CertificateFile.writeTemporary(Data()) == nil, "no certificate yet, nothing to share")
     }
 }
+
+/// macOS keeps one Accessibility entry per bundle ID, bound to whichever build
+/// registered it. A development or test build sharing the installed app's ID
+/// takes over that entry, and the installed app then asks for permission
+/// although the switch in System Settings is on.
+@Suite struct BuildIdentityTests {
+    @Test func developmentBuildsNeverShareTheInstalledAppsIdentity() {
+        #expect(Bundle.main.bundleIdentifier == "local.palmlite.mac.debug")
+    }
+}

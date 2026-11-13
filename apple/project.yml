@@ -59,6 +59,12 @@ targets:
           - -framework CoreGraphics
         OTHER_SWIFT_FLAGS: -Xcc -fmodule-map-file=$(SRCROOT)/Generated/cmdpalm_coreFFI.modulemap
         ENABLE_USER_SCRIPT_SANDBOXING: NO
+      configs:
+        # Development and test builds get their own identity. macOS keeps one
+        # Accessibility entry per bundle ID, bound to the build that registered
+        # it, so a shared ID lets a Debug run take over the installed app's.
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: local.palmlite.mac.debug
 
   CmdPalmTests:
     type: bundle.unit-test
